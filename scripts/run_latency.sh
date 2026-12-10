@@ -26,16 +26,15 @@ ATTN_TYPE="${ATTN_TYPE:-CometKV}"
 COMETKV_SELECTOR="${COMETKV_SELECTOR:-asym_n8}"
 MAX_SAMPLES="${MAX_SAMPLES:-1}"
 DRY_RUN="${DRY_RUN:-0}"
-LENGTHS="${LENGTHS:-16384 32768 65536 98304}"
+LENGTHS="${LENGTHS:-32768 98304}"
 DTYPE="${DTYPE:-bf16}"
 BATCH_SIZES="${BATCH_SIZES:-1}"
-MAX_NEW_LENGTH="${MAX_NEW_LENGTH:-128}"
-IGNORE_FIRST_STEPS="${IGNORE_FIRST_STEPS:-5}"
-USE_CUDA_GRAPH="${USE_CUDA_GRAPH:-1}"
+MAX_NEW_LENGTH="${MAX_NEW_LENGTH:-256}"
+IGNORE_FIRST_STEPS="${IGNORE_FIRST_STEPS:-1}"
 PREFILL_BSZ="${PREFILL_BSZ:-1}"
 PREFILL_METHOD="${PREFILL_METHOD:-full}"
 DATA_PATH="${DATA_PATH:-${REPO_ROOT}/test_data/fwe.json}"
-COMETKV_MIN_RETRIEVAL_TOPK="${COMETKV_MIN_RETRIEVAL_TOPK:-0}"
+COMETKV_MIN_RETRIEVAL_TOPK="${COMETKV_MIN_RETRIEVAL_TOPK:-16}"
 COMETKV_TOKEN_CACHE_SIZE="${COMETKV_TOKEN_CACHE_SIZE:-1024}"
 SIG_BITS="${SIG_BITS:-128}"
 SIG_SEED="${SIG_SEED:-1234}"
@@ -49,7 +48,7 @@ Usage: bash scripts/run_latency.sh
 
 Environment overrides:
   MODEL_NAME=llama|llama-3.1 MODEL_PATH=/path/to/model GPU_ID=0 DEVICE=cuda:0
-  LENGTHS="16384 32768 65536 98304" BATCH_SIZES=1 MAX_NEW_LENGTH=128 USE_CUDA_GRAPH=1
+  LENGTHS="32768 98304" BATCH_SIZES=1 MAX_NEW_LENGTH=256
   BUDGET=0.02 SINK=4 RECENT=32 COMETKV_SELECTOR=asym_n8
   DRY_RUN=1 CONDA_ENV=cometkv
 USAGE
@@ -116,19 +115,19 @@ resolve_model() {
       MODEL_KEY="${MODEL_KEY:-llama-3-8b-1048k}"
       MODEL_TAG="${MODEL_TAG:-Llama-3-8B-Instruct-Gradient-1048k}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-Llama-3-8B-Instruct-Gradient-1048k}"
-      MODEL_PATH="${MODEL_PATH:-gradientai/Llama-3-8B-Instruct-Gradient-1048k}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/Llama-3-8B-Instruct-Gradient-1048k}"
       ;;
     deepseek-r1-distill-llama-8b|deepseek-r1-distill-llama-8b)
       MODEL_KEY="${MODEL_KEY:-deepseek-r1-distill-llama-8b}"
       MODEL_TAG="${MODEL_TAG:-DeepSeek-R1-Distill-Llama-8B}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-DeepSeek-R1-Distill-Llama-8B}"
-      MODEL_PATH="${MODEL_PATH:-deepseek-ai/DeepSeek-R1-Distill-Llama-8B}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/DeepSeek-R1-Distill-Llama-8B}"
       ;;
     deepseek-r1-distill-qwen-7b|deepseek-r1-distill-qwen-7b)
       MODEL_KEY="${MODEL_KEY:-deepseek-r1-distill-qwen-7b}"
       MODEL_TAG="${MODEL_TAG:-DeepSeek-R1-Distill-Qwen-7B}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-DeepSeek-R1-Distill-Qwen-7B}"
-      MODEL_PATH="${MODEL_PATH:-deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/DeepSeek-R1-Distill-Qwen-7B}"
       ;;
     *)
       echo "Unsupported MODEL_NAME=${MODEL_NAME}" >&2
@@ -195,7 +194,7 @@ write_run_config() {
   export REPO_ROOT CONDA_ENV DATA_ROOT RULER_DATA_DIR GPU_ID CUDA_VISIBLE_DEVICES DEVICE
   export MODEL_NAME MODEL_KEY MODEL_TAG CONFIG_MODEL_NAME MODEL_PATH
   export BUDGET SINK RECENT ATTN_TYPE COMETKV_SELECTOR MAX_SAMPLES LENGTHS DTYPE
-  export BATCH_SIZES MAX_NEW_LENGTH IGNORE_FIRST_STEPS USE_CUDA_GRAPH PREFILL_BSZ PREFILL_METHOD DATA_PATH
+  export BATCH_SIZES MAX_NEW_LENGTH IGNORE_FIRST_STEPS PREFILL_BSZ PREFILL_METHOD DATA_PATH
   export COMETKV_MIN_RETRIEVAL_TOPK COMETKV_TOKEN_CACHE_SIZE SIG_BITS SIG_SEED SIG_CHUNK_SIZE
   export TEMPERATURE DO_SAMPLE RUN_NAME RUN_DIR OUTPUT_DIR LOG_FILE DRY_RUN
   python3 - <<'PY'
@@ -208,7 +207,7 @@ keys = [
     "CUDA_VISIBLE_DEVICES", "DEVICE", "MODEL_NAME", "MODEL_KEY", "MODEL_TAG",
     "CONFIG_MODEL_NAME", "MODEL_PATH", "BUDGET", "SINK", "RECENT", "ATTN_TYPE",
     "COMETKV_SELECTOR", "MAX_SAMPLES", "LENGTHS", "DTYPE", "BATCH_SIZES",
-    "MAX_NEW_LENGTH", "IGNORE_FIRST_STEPS", "USE_CUDA_GRAPH", "PREFILL_BSZ", "PREFILL_METHOD",
+    "MAX_NEW_LENGTH", "IGNORE_FIRST_STEPS", "PREFILL_BSZ", "PREFILL_METHOD",
     "DATA_PATH", "COMETKV_MIN_RETRIEVAL_TOPK", "COMETKV_TOKEN_CACHE_SIZE",
     "SIG_BITS", "SIG_SEED", "SIG_CHUNK_SIZE", "TEMPERATURE", "DO_SAMPLE",
     "RUN_NAME", "RUN_DIR", "OUTPUT_DIR", "LOG_FILE", "DRY_RUN",
@@ -286,7 +285,6 @@ LATENCY_CMD=(
   --cometkv_static_pattern_start "${SINK}"
   --cometkv_static_pattern_end "${RECENT}"
   --cometkv_exclude_preserved_from_budget
-  "$([[ "${USE_CUDA_GRAPH}" == "1" ]] && echo --use_cuda_graph || echo --no-use_cuda_graph)"
   --output_dir "${OUTPUT_DIR}"
   --csv_name raw_latency.csv
   --jsonl_name raw_latency.jsonl

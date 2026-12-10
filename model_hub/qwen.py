@@ -89,7 +89,7 @@ class QwenModel(LLM):
         self.head_dim = self.hidden_size // self.num_heads
         self.base = _resolve_rope_theta(self.config)
         self.max_position_embeddings = self.config.max_position_embeddings
-        self.yarn_factor = 4  # YaRN x4 for all Qwen-family models (COMETKV_QWEN_YARN=on); auto = only above 32768
+        self.yarn_factor = 4         # # qwen2.5 use yarn in context length larger than 32768
         self.vocab_size = self.config.vocab_size
         self.eos_tokens = [self.config.eos_token_id]
 
@@ -97,9 +97,9 @@ class QwenModel(LLM):
 
     
     def _set_cos_sin_cache(self):
-        yarn_mode = os.environ.get("COMETKV_QWEN_YARN", "on").lower()
+        yarn_mode = os.environ.get("ICDE_QWEN_YARN", "auto").lower()
         if yarn_mode not in ("auto", "on", "off"):
-            raise ValueError("COMETKV_QWEN_YARN must be auto, on or off")
+            raise ValueError("ICDE_QWEN_YARN must be auto, on or off")
         use_yarn = yarn_mode == "on" or (yarn_mode == "auto" and self.max_length > 32768)
         if use_yarn:
             def find_correction_dim(num_rotations, dim, base, max_position_embeddings):
@@ -266,7 +266,7 @@ class QwenModel(LLM):
                 sig_seed=cometkv_config.get("sig_seed", 1234),
                 sig_mode=cometkv_config["sig_mode"],
                 sig_token_cache_size=cometkv_config["sig_token_cache_size"],
-                sig_min_retrieval_topk=cometkv_config.get("sig_min_retrieval_topk", 0),
+                sig_min_retrieval_topk=cometkv_config.get("sig_min_retrieval_topk", 16),
                 exclude_preserved_from_budget=cometkv_config.get("exclude_preserved_from_budget", True),
                 cpu_kv_quant=cometkv_config.get("cpu_kv_quant", "none"),
                 kv_store_device=cometkv_config.get("kv_store_device", "cpu"),
@@ -276,18 +276,12 @@ class QwenModel(LLM):
                 mean_update_alpha=cometkv_config.get("mean_update_alpha", 0.0),
                 norm_margin=cometkv_config.get("norm_margin", 0.0),
                 full_recompute_interval=cometkv_config.get("full_recompute_interval", 0),
-                sample_frac=cometkv_config.get("sample_frac", 0.25),
-                sample_size=cometkv_config.get("sample_size", 256),
-                sample_mode=cometkv_config.get("sample_mode", "fraction"),
-                sample_max_m=cometkv_config.get("sample_max_m", 256),
-                sample_min_m=cometkv_config.get("sample_min_m", 64),
-                token_cache_mult=cometkv_config.get("token_cache_mult", 2.0),
-                token_cache_round=cometkv_config.get("token_cache_round", 8),
+                sample_frac=cometkv_config.get("sample_frac", 0.0),
+                sample_size=cometkv_config.get("sample_size"),
                 sig_max_retrieval_topk=cometkv_config.get("sig_max_retrieval_topk", 0),
                 sample_tau=cometkv_config.get("sample_tau", 1.0),
                 sample_seed=cometkv_config.get("sample_seed", 1234),
-                tail_in_budget=cometkv_config.get("tail_in_budget", True),
-                sample_min_context=cometkv_config.get("sample_min_context", 32768),
+                opt_config=cometkv_config.get("opt_config"),
                 core=cometkv_config["core"],
                 prefill_bsz=self.prefill_bsz,
                 num_gpus=self.num_gpus,

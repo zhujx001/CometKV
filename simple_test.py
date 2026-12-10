@@ -28,8 +28,7 @@ def parse_args():
     parser.add_argument("--prefill_bsz", type=int, default=1, help="Prefilling batch size")
     parser.add_argument("--gen_len", type=int, default=100, help="Generation length")
     parser.add_argument("--do_sample", action='store_true', help="Whether to use sampling when decoding")
-    parser.add_argument("--use_cuda_graph", action=argparse.BooleanOptionalAction, default=True,
-                        help="Capture/replay the CometKV decode step with CUDA graphs (default); --no-use_cuda_graph runs eagerly")
+    parser.add_argument("--use_cuda_graph", action='store_true', help="Capture/replay the CometKV decode step with CUDA graphs")
     parser.add_argument("--profile_timing", action='store_true', help="Print TTFT/TPOT/end-to-end timing")
     parser.add_argument("--collect_step_latency", action='store_true', help="Collect per-decode-step latency and print robust stats")
     parser.add_argument("--max_input_len", type=int, default=0, help="Truncate the prompt to this many tokens (0=full)")
@@ -107,6 +106,9 @@ if __name__ == "__main__":
         cometkv_mean_update_alpha=args.cometkv_mean_update_alpha,
         cometkv_norm_margin=args.cometkv_norm_margin,
         cometkv_full_recompute_interval=args.cometkv_full_recompute_interval,
+        cometkv_v2_opt=args.cometkv_v2_opt,
+        cometkv_legacy_v1=args.legacy_v1,
+        cometkv_metric_warping_path=args.cometkv_metric_warping_path,
     )
     llm = load_model(model_name, max_len, dtype, device, tokenizer)
 

@@ -29,8 +29,6 @@ def parse_args():
                         help="Prefilling method")
     parser.add_argument("--context_len", type=int, default=120000, help="Input context length")
     parser.add_argument("--gen_len", type=int, default=100, help="Generation length")
-    parser.add_argument("--use_cuda_graph", action=argparse.BooleanOptionalAction, default=True,
-                        help="Capture/replay the CometKV decode step with CUDA graphs (default); --no-use_cuda_graph runs eagerly")
     parser.add_argument("--task_name", type=str, default="NIAH", choices=["NIAH", "fwe", "vt", "qa1", "AIME"],
                         help="Test task name")
     parser = add_model_args(parser)
@@ -88,6 +86,7 @@ if __name__ == "__main__":
         cometkv_exclude_preserved_from_budget=args.cometkv_exclude_preserved_from_budget,
         cometkv_stats_mode=args.cometkv_stats_mode,
         cometkv_query_aggregation=args.cometkv_query_aggregation,
+        cometkv_legacy_v1=getattr(args, "legacy_v1", False),
     )
     llm = load_model(model_name, max_len, dtype, device)
 
@@ -100,7 +99,6 @@ if __name__ == "__main__":
         do_sample=False, 
         ignore_eos=True,
         prefill_bsz=args.prefill_bsz,
-        use_cuda_graph=args.use_cuda_graph,
         prefill_method=args.prefill_method
     )
     

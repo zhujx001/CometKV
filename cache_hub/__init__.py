@@ -1,6 +1,7 @@
 _CACHE_CLASS_MODULES = {
     "flash_attn_cache": ".flash_attn_cache",
     "cometkv_cache": ".cometkv_cache",
+    "CometKVOptConfig": ".cometkv_opt_config",
     "exact_topk_cache": ".exact_topk_cache",
 }
 

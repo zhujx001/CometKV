@@ -21,7 +21,7 @@ def build_sweep_argv(extra_args: list[str] | None = None) -> list[str]:
         "--data_path",
         str(DEFAULT_DATA_PATH),
         "--lengths",
-        "16k,32k,64k,96k",
+        "32k,64k,96k",
         "--batch_sizes",
         "1",
         "--output_dir",

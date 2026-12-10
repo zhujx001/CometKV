@@ -1,7 +1,5 @@
-"""Growing head budgets, tail budget accounting (paper: tail inside rho; legacy: additional
-tail), the sampling context threshold, token-cache sizing, and tail sampling regressions."""
+"""Growing head budgets and full-support, additional tail sampling regressions."""
 
-import inspect
 import math
 import os
 
@@ -25,18 +23,15 @@ def isolate_environment(monkeypatch):
     for name in list(os.environ):
         if name.startswith("COMETKV_SAMPLE_") or name in (
             "COMETKV_MAX_RETRIEVAL_TOPK", "COMETKV_QUERY_AGG", "COMETKV_STATS_MODE",
-            "COMETKV_TAIL_IN_BUDGET", "COMETKV_TOKEN_CACHE_SLOTS", "COMETKV_TOKEN_CACHE_ROUND",
         ):
             monkeypatch.delenv(name)
     monkeypatch.setenv("COMETKV_TOKEN_CACHE_MULT", "1")
+    monkeypatch.setenv("COMETKV_OPT_ENABLE", "0")
     torch.manual_seed(734)
 
 
 def make_cache(prompt=128, generation=514, layers=1, **overrides):
-    # Defaults pin the legacy accounting (a fixed m on top of the head, no context threshold) so
-    # the short-prompt regressions below keep exercising the tail; paper-mode tests override them.
     parameters = dict(
-        tail_in_budget=False, sample_min_context=0, sample_mode="size",
         valid_start=np.zeros(1, dtype=np.int32), layer_num=layers, batch_size=1,
         max_length=prompt + generation, max_new_length=generation,
         num_key_value_heads=2, num_heads=8, head_dim=128, dtype=DTYPE,
@@ -108,137 +103,6 @@ def test_unplanned_capacity_overflow_is_not_silently_clipped():
     cache.selected_indices_buffer = cache.selected_indices_buffer[:, :21].contiguous()
     with pytest.raises(RuntimeError, match="exceeds preallocated"):
         cache._update_retrieval_plan(cache.prompt_lengths + 8193)
-
-
-def test_paper_accounting_is_the_constructor_default():
-    parameters = inspect.signature(cometkv_cache.__init__).parameters
-    expected = dict(tail_in_budget=True, sample_min_context=32768, sample_mode="fraction",
-                    sample_frac=0.25, sample_size=256, sample_max_m=256, sample_min_m=64,
-                    token_cache_mult=2.0, token_cache_round=8)
-    assert {name: parameters[name].default for name in expected} == expected
-
-
-@pytest.mark.parametrize("budget,min_m,expected_m", [
-    (0.02, 64, 0),     # K_t = 163: floor(K_t / 4) = 40 < MIN_M 64, head-only
-    (0.02, 32, 40),    # MIN_M 32: m = floor(K_t / 4)
-    (0.1, 64, 204),    # K_t = 819
-    (0.2, 64, 256),    # K_t = 1638: floor(K_t / 4) = 409, capped at MAX_M 256
-])
-def test_fraction_mode_samples_a_quarter_of_the_budget_capped_at_max_m(budget, min_m, expected_m):
-    cache = make_cache(prompt=8192, generation=2, retrieval_budget=budget, sample_mode="fraction",
-                       sample_frac=0.25, sample_min_m=min_m, tail_in_budget=True, sample_min_context=0)
-    budget_k = int(budget * 8192)
-    assert cache.active_sample_len_host == expected_m
-    assert cache.active_sparse_len_host == budget_k - expected_m
-    assert cache.active_retrieval_len_host == budget_k
-
-
-def test_fraction_mode_with_additional_accounting_keeps_the_full_head():
-    cache = make_cache(prompt=8192, generation=2, retrieval_budget=0.1, sample_mode="fraction",
-                       sample_frac=0.25, tail_in_budget=False, sample_min_context=0)
-    assert (cache.active_sparse_len_host, cache.active_sample_len_host) == (819, 204)
-
-
-def test_off_mode_never_samples():
-    cache = make_cache(prompt=8192, generation=2, sample_mode="off", sample_size=256,
-                       tail_in_budget=True, sample_min_context=0)
-    assert (cache.active_sparse_len_host, cache.active_sample_len_host) == (163, 0)
-
-
-@pytest.mark.parametrize("env,match", [
-    ({"COMETKV_SAMPLE_MODE": "ratio"}, "COMETKV_SAMPLE_MODE"),
-    ({"COMETKV_SAMPLE_SIZE": "64"}, "COMETKV_SAMPLE_MODE"),       # SIZE alone is ambiguous now
-    ({"COMETKV_SAMPLE_MODE": "fraction", "COMETKV_SAMPLE_FRAC": "1.0"}, "COMETKV_SAMPLE_FRAC"),
-    ({"COMETKV_TOKEN_CACHE_ROUND": "12"}, "COMETKV_TOKEN_CACHE_ROUND"),
-    ({"COMETKV_TOKEN_CACHE_SLOTS": "100"}, "COMETKV_TOKEN_CACHE_SLOTS"),
-])
-def test_invalid_sampling_and_cache_settings_fail_fast(monkeypatch, env, match):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    with pytest.raises(ValueError, match=match):
-        make_cache()
-
-
-def test_sample_mode_environment_selects_size_with_the_given_count(monkeypatch):
-    monkeypatch.setenv("COMETKV_SAMPLE_MODE", "size")
-    monkeypatch.setenv("COMETKV_SAMPLE_SIZE", "48")
-    cache = make_cache(prompt=8192, generation=2, sample_mode="fraction", tail_in_budget=True,
-                       sample_min_context=0)
-    assert (cache.sample_mode, cache.active_sample_len_host, cache.active_sparse_len_host) == ("size", 48, 115)
-
-
-@pytest.mark.parametrize("size", [32, 64, 128])
-def test_paper_tail_is_charged_to_the_budget(size):
-    # K_t = floor(0.02 * L_t) at L_t = 8192 / 8321 / 8449; the head gives up m of them.
-    cache = make_cache(prompt=8192, generation=514, sample_size=size,
-                       tail_in_budget=True, sample_min_context=0)
-    for generated, budget in ((0, 163), (129, 166), (257, 168)):
-        cache._update_retrieval_plan(cache.prompt_lengths + generated)
-        assert cache.active_sample_len_host == size
-        assert cache.active_sparse_len_host == budget - size
-        assert cache.requested_sparse_len_host == budget - size
-        assert (cache.topk_buffer == budget - size).all()
-        assert cache.active_retrieval_len_host == budget
-
-
-@pytest.mark.parametrize("in_budget", [True, False])
-def test_tail_starts_at_the_context_threshold(in_budget):
-    cache = make_cache(prompt=8192, generation=514, sample_size=64,
-                       tail_in_budget=in_budget, sample_min_context=8321)
-    for generated, budget, m in ((0, 163, 0), (128, 166, 0), (129, 166, 64), (257, 168, 64)):
-        cache._update_retrieval_plan(cache.prompt_lengths + generated)
-        head = budget - m if in_budget else budget
-        assert cache.active_sample_len_host == m
-        assert cache.active_sparse_len_host == head
-        assert cache.active_retrieval_len_host == head + m
-
-
-def test_paper_tail_is_disabled_when_the_budget_cannot_hold_it():
-    # K_t = 20 / 40 <= m = 64: a non-empty head and the tail cannot both fit in rho.
-    cache = make_cache(prompt=1024, generation=1026, sample_size=64,
-                       tail_in_budget=True, sample_min_context=0)
-    for generated, budget in ((0, 20), (1025, 40)):
-        cache._update_retrieval_plan(cache.prompt_lengths + generated)
-        assert cache.active_sample_len_host == 0
-        assert cache.active_sparse_len_host == budget
-    # m == K_t would also leave an empty head.
-    cache = make_cache(prompt=8192, generation=2, sample_size=163,
-                       tail_in_budget=True, sample_min_context=0)
-    assert cache.active_sample_len_host == 0
-    assert cache.active_sparse_len_host == 163
-
-
-@pytest.mark.parametrize("flag,expected", [("0", False), ("1", True)])
-def test_tail_budget_environment_overrides_the_config(monkeypatch, flag, expected):
-    monkeypatch.setenv("COMETKV_TAIL_IN_BUDGET", flag)
-    monkeypatch.setenv("COMETKV_SAMPLE_MIN_CONTEXT", "4096")
-    cache = make_cache(tail_in_budget=not expected, sample_min_context=0)
-    assert cache.tail_in_budget is expected
-    assert cache.sample_min_context == 4096
-
-
-@pytest.mark.parametrize("name,value", [
-    ("COMETKV_TAIL_IN_BUDGET", "yes"), ("COMETKV_SAMPLE_MIN_CONTEXT", "-1"),
-])
-def test_invalid_tail_budget_settings_fail_fast(monkeypatch, name, value):
-    monkeypatch.setenv(name, value)
-    with pytest.raises(ValueError, match=name):
-        make_cache()
-
-
-@pytest.mark.parametrize("mult_env,prompt,generation,expected", [
-    (None, 8192, 514, 352),   # default: K = floor(0.02 * 8706) = 174 -> 2K = 348 -> 8-way sets
-    ("2", 2048, 4096, 248),   # sized for the largest K of the request: floor(0.02 * 6144) = 122
-    ("1", 8192, 514, 1024),   # MULT <= 1 keeps the legacy 1024-rounded, top-k sized cache
-])
-def test_token_cache_holds_twice_the_request_budget(monkeypatch, mult_env, prompt, generation, expected):
-    if mult_env is None:
-        monkeypatch.delenv("COMETKV_TOKEN_CACHE_MULT")
-    else:
-        monkeypatch.setenv("COMETKV_TOKEN_CACHE_MULT", mult_env)
-    cache = make_cache(prompt=prompt, generation=generation)
-    assert cache.sig_token_cache_size == expected
-    assert all(ids.size(1) == expected for ids in cache.token_cache_ids)
 
 
 @pytest.mark.parametrize("clip", [0.0, 4.0])
@@ -381,26 +245,6 @@ def test_multilayer_tail_matches_current_head_oracle(monkeypatch, aggregation, s
     torch.testing.assert_close(output.reshape_as(expected).float(), expected, atol=2e-2, rtol=2e-2)
 
 
-def test_paper_tail_turns_on_in_a_running_cache_and_matches_oracle(monkeypatch):
-    monkeypatch.setenv("COMETKV_SAMPLE_CLIP", "0.5")
-    cache = make_cache(layers=2, prompt=8192, generation=2, sample_size=64,
-                       tail_in_budget=True, sample_min_context=8193)
-    assert cache.active_sample_len_host == 0
-    assert cache.active_sparse_len_host == 163
-    query = torch.randn((1, 1, 8, 128), dtype=DTYPE, device=DEVICE)
-    cache.sparse_attention(query, 0)              # head-only step below the threshold
-    cache.sample_min_context = 8192               # the context now reaches the threshold
-    cache._update_retrieval_plan(cache.prompt_lengths)
-    assert cache.active_sample_len_host == 64
-    assert cache.active_sparse_len_host == 163 - 64
-    cache.sparse_attention(query, 0)
-    assert cache._sample_state[DEVICE]["m"] == 64
-    query.normal_()
-    output = cache.sparse_attention(query, 1)
-    expected = attention_oracle(cache, query, 1, clip=0.5)
-    torch.testing.assert_close(output.reshape_as(expected).float(), expected, atol=2e-2, rtol=2e-2)
-
-
 def test_tail_only_proposal_draws_less_from_the_owner_head(monkeypatch):
     def owner_head_share(exclude):
         monkeypatch.setenv("COMETKV_SAMPLE_EXCLUDE_HEAD", exclude)
@@ -446,18 +290,3 @@ def test_cuda_graph_replays_new_queries_noise_and_heads(monkeypatch, topk_impl):
         graph.replay()
         expected = attention_oracle(cache, queries[1], 1, clip=0.5)
         torch.testing.assert_close(output.reshape_as(expected).float(), expected, atol=2e-2, rtol=2e-2)
-
-
-@pytest.mark.parametrize("env,expected", [
-    ({"COMETKV_TOKEN_CACHE_ROUND": "1024"}, 1024),   # legacy granularity: 2 x 174 = 348 -> 1024
-    ({"COMETKV_TOKEN_CACHE_ROUND": "64"}, 384),
-    ({"COMETKV_TOKEN_CACHE_SLOTS": "512"}, 512),     # explicit capacity, MULT ignored
-    ({"COMETKV_TOKEN_CACHE_SLOTS": "512", "COMETKV_TOKEN_CACHE_MULT": "1"}, 512),
-])
-def test_token_cache_rounding_and_explicit_slots(monkeypatch, env, expected):
-    monkeypatch.setenv("COMETKV_TOKEN_CACHE_MULT", "2")
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    cache = make_cache(prompt=8192, generation=514)
-    assert cache.sig_token_cache_size == expected
-    assert all(ids.size(1) == expected for ids in cache.token_cache_ids)

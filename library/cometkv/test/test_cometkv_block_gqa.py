@@ -26,6 +26,7 @@ def isolate_environment(monkeypatch):
     # The score oracles below model the 120-bit scorer without query centering (the default);
     # tests that exercise query centering opt in explicitly.
     monkeypatch.setenv("COMETKV_QCENTER", "off")
+    monkeypatch.setenv("COMETKV_OPT_ENABLE", "0")
     torch.manual_seed(123)
 
 
@@ -40,9 +41,6 @@ def make_cache(prompt=64, group=4, batch=1, layers=1, **overrides):
         sig_chunk_size=16384, sig_seed=1234, sig_mode="random_orth",
         sig_token_cache_size=16, prefill_bsz=batch, num_gpus=1, model_size=8,
         query_aggregation="mean_prob",  # These probability-oracle tests opt in explicitly.
-        # Tiny prompts: keep the tail on (additional accounting, no context threshold) so the
-        # proposal oracles still run; paper accounting is covered in test_cometkv_tail_budget.py.
-        tail_in_budget=False, sample_min_context=0,
     )
     parameters.update(overrides)
     cache = cometkv_cache(**parameters)
@@ -131,13 +129,11 @@ def test_block_stats_freeze_old_signatures_and_cover_new_norms(monkeypatch, cent
     old_lo = cache.sig_norm_lo[0].clone()
     old_step = cache.sig_norm_step[0].clone()
     block = seal(cache)
-    # Block-0 statistics = the 64-token prompt minus the 4 sink tokens.
-    prompt_mean = prompt[0][:, 4:].mean(1)
-    mean = (block.mean(1) if stats_mode == "block" else prompt_mean) if center else torch.zeros_like(block[:, 0])
+    mean = (block.mean(1) if stats_mode == "block" else prompt[0].mean(1)) if center else torch.zeros_like(block[:, 0])
     residual = block - mean[:, None]
     logs = residual.norm(dim=-1).clamp_min(1e-6).log()
     if center:
-        torch.testing.assert_close(cache.sig_block_centers[0][:, 1], mean - prompt_mean)
+        torch.testing.assert_close(cache.sig_block_centers[0][:, 1], mean - prompt[0].mean(1))
     torch.testing.assert_close(cache.sig_block_norm_lo[0][:, 1], logs.amin(1))
     torch.testing.assert_close(cache.sig_block_norm_step[0][:, 1], (logs.amax(1) - logs.amin(1)) / 255)
     snapshot = cache.sig_block_centers[0][:, 1].clone()
@@ -319,7 +315,7 @@ def test_tail_eager_and_graph_driver_draw_same_independent_windows(monkeypatch):
     caches=[]
     for _ in range(2):
         torch.manual_seed(123)
-        cache, _ = make_cache(prompt=256, layers=2, sample_mode="size", sample_size=32)
+        cache, _ = make_cache(prompt=256, layers=2, sample_size=32)
         cache._sample_state_for(0, torch.device(DEVICE))
         caches.append(cache)
     queries = torch.randn(1, 1, 8, 128, device=DEVICE, dtype=DTYPE)
@@ -342,7 +338,7 @@ def test_tail_eager_and_graph_driver_draw_same_independent_windows(monkeypatch):
 
 
 def test_tail_update_waits_for_each_layer_to_publish_new_cpu_keys():
-    cache, _ = make_cache(prompt=128, layers=2, sample_mode="size", sample_size=64)
+    cache, _ = make_cache(prompt=128, layers=2, sample_size=64)
     cache.cpu_kv_cache[1][:, 128:224].fill_(float('nan'))
     seal(cache, layer=0, shift=0.5)
     cache._update_retrieval_plan(cache.prompt_lengths + 129)
@@ -368,8 +364,7 @@ def test_query_centered_scoring_cuda_graph_replay_matches_eager(qcenter, monkeyp
     seal(cache)   # block-sealed keys get their own q_bias entries
     cache._update_retrieval_plan(cache.prompt_lengths + 129)
     start, end = cache.plan_range1_start_host, cache.plan_range1_end_host
-    qbias = cache.q_bias[0] if cache.q_bias is not None else cache._qbias_from_signatures(0)
-    assert qbias[:, start:end].abs().sum() > 0
+    assert cache.q_bias[0][:, start:end].abs().sum() > 0
     queries = torch.randn(1, 1, 8, 128, device=DEVICE, dtype=DTYPE)
     warm = torch.cuda.Stream()
     warm.wait_stream(torch.cuda.current_stream())
@@ -390,36 +385,3 @@ def test_query_centered_scoring_cuda_graph_replay_matches_eager(qcenter, monkeyp
     torch.testing.assert_close(replayed, cache._asym_scores_buffers[DEVICE][:, start:end])
     assert torch.equal(replayed_sel.sort(1).values,
                        cache.selected_indices_buffer[:, :cache.active_sparse_len_host].sort(1).values)
-
-
-@pytest.mark.parametrize("score_impl", ["lookup", "scalar"])
-def test_16b_signature_scores_match_the_fp32_buffer_path(monkeypatch, score_impl):
-    # 16 B/token: the scorer decodes c from signature byte 14 with per-block ranges. Adding the
-    # same decoded c from a per-token fp32 buffer after the kernel must give identical scores.
-    monkeypatch.setenv("COMETKV_QCENTER", "8bit")
-    monkeypatch.setenv("COMETKV_SCORE_IMPL", score_impl)
-    cache, _ = make_cache(query_aggregation="q_sum")
-    assert cache.qbias_in_signature and cache.q_bias is None
-    seal(cache)
-    seal(cache, start=96, count=128, shift=-7.0)
-    cache._update_retrieval_plan(cache.prompt_lengths + 257)
-    queries = torch.randn(1, 1, 8, 128, device=DEVICE, dtype=DTYPE)
-    cache._grouped_query_asym_topk(queries, 0)
-    actual = cache._asym_scores_buffers[DEVICE].clone()
-    selected = cache.selected_indices_buffer[:, :cache.active_sparse_len_host].sort(1).values
-    decoded = cache._qbias_from_signatures(0)
-    cache.qbias_in_signature, cache.q_bias = False, [decoded]
-    cache._grouped_query_asym_topk(queries, 0)
-    assert torch.equal(actual, cache._asym_scores_buffers[DEVICE])
-    assert torch.equal(selected, cache.selected_indices_buffer[:, :cache.active_sparse_len_host].sort(1).values)
-
-
-def test_16b_sealed_block_c_decodes_within_half_a_step(monkeypatch):
-    monkeypatch.setenv("COMETKV_QCENTER", "8bit")
-    cache, _ = make_cache(query_aggregation="q_sum")
-    block = seal(cache)                       # tokens [prompt, prompt + 96), block statistics
-    start = cache.lockstep_prompt_length_host
-    exact = torch.einsum("rtd,rd->rt", block - block.mean(1, keepdim=True), cache.q_mean[0])
-    decoded = cache._qbias_from_signatures(0)[:, start:start + block.size(1)]
-    step = (exact.amax(1, keepdim=True) - exact.amin(1, keepdim=True)) / 255.0
-    assert ((decoded - exact).abs() <= step * 0.5 + 1e-3).all()

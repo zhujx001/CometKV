@@ -15,7 +15,7 @@ def _default_cometkv_config():
         "sig_topk": 0,
         "sig_chunk_size": 131072,
         "sig_token_cache_size": 1024,
-        "sig_min_retrieval_topk": 0,
+        "sig_min_retrieval_topk": 16,
         "exclude_preserved_from_budget": True,
         "cpu_kv_quant": "none",
         "stats_mode": "block",
@@ -38,9 +38,8 @@ def add_config_args(parser):
     parser.add_argument("--sig_bits", type=int, default=128, help="Signature bit width for CometKV")
     parser.add_argument("--sig_seed", type=int, default=1234, help="Random projection seed for CometKV")
     parser.add_argument("--sig_chunk_size", type=int, default=131072, help="Chunk size for CometKV signature retrieval")
-    parser.add_argument("--cometkv_min_retrieval_topk", type=int, default=0,
-                        help="Minimum CometKV retrieval topk per row when candidates exist. "
-                             "0 (default, paper) uses K_t = floor(rho * L_t) without a floor.")
+    parser.add_argument("--cometkv_min_retrieval_topk", type=int, default=16,
+                        help="Minimum CometKV retrieval topk per row when candidates exist. Set 0 to disable.")
     parser.add_argument("--cometkv_token_cache_size", type=int, default=1024,
                         help="Minimum CometKV token cache slots per row. Runtime may raise it to the retrieval topk.")
     parser.add_argument("--cometkv_static_pattern_start", type=int, default=None,
@@ -62,8 +61,8 @@ def add_config_args(parser):
     parser.add_argument("--cometkv_selector", type=str, default="asym_n8",
                         choices=["asym_n8"],
                         help="CometKV retrieval selector. 'asym_n8' (default): asymmetric scoring over "
-                             "a 16B/token signature (112 sign bits + 8-bit query-centering code + "
-                             "8-bit log-norm) plus per-block statistics and shared scoring workspace.")
+                             "120 sign bits + 8-bit log-norm packed in the same 16B/token signature "
+                             "plus per-block statistics and shared scoring workspace.")
     parser.add_argument("--cometkv_stats_mode", choices=["block", "mu_frozen", "frozen"], default="block",
                         help="block: update mean and norm scale per block; mu_frozen: freeze prompt mean "
                              "and update norm scale per block; frozen: freeze both prompt statistics.")
@@ -77,6 +76,13 @@ def add_config_args(parser):
     parser.add_argument("--cometkv_full_recompute_interval", type=int, default=0,
                         help="Frozen-mode ablation: rebuild all statistics/signatures on eviction "
                              "boundaries after N evicted tokens. 0 = disabled; incompatible with block mode.")
+    parser.add_argument("--cometkv_v2_opt", action="store_true", default=None,
+                        help="(Deprecated no-op: CometKV v2 optimizations are enabled by default; "
+                             "pass --legacy_v1 or set COMETKV_OPT_ENABLE=0 to disable.)")
+    parser.add_argument("--legacy_v1", action="store_true", default=False,
+                        help="Disable CometKV v2 optimizations and fall back to the legacy v1 baseline.")
+    parser.add_argument("--cometkv_metric_warping_path", type=str, default="",
+                        help="Optional path to offline calibrated RoPE-equivariant diagonal metric warping tensor.")
     return parser
 
 
@@ -101,7 +107,7 @@ def get_numa_node_core_count(node_id=0):
 def generate_config(
     model_name, context_len, attn_type, 
     retrieval_budget=0.02, sig_bits=128, sig_seed=1234, sig_chunk_size=131072,
-    cometkv_min_retrieval_topk=0,
+    cometkv_min_retrieval_topk=16,
     cometkv_token_cache_size=1024,
     cometkv_static_pattern_start=None,
     cometkv_static_pattern_end=None,
@@ -114,15 +120,10 @@ def generate_config(
     cometkv_stats_mode="block",
     cometkv_query_aggregation="q_sum",
     cometkv_head_extra_tokens=0,
-    cometkv_tail_in_budget=True,
-    cometkv_sample_min_context=32768,
-    cometkv_sample_mode="fraction",
-    cometkv_sample_frac=0.25,
-    cometkv_sample_size=256,
-    cometkv_sample_max_m=256,
-    cometkv_sample_min_m=64,
-    cometkv_token_cache_mult=2.0,
-    cometkv_token_cache_round=8,
+    cometkv_v2_opt=None,
+    cometkv_opt_config=None,
+    cometkv_metric_warping_path="",
+    cometkv_legacy_v1=False,
 ):
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
     MODEL_NAME = model_name.split("/")[-1]+'.json'
@@ -154,8 +155,8 @@ def generate_config(
         _config[attn_type]["cpu_kv_quant"] = str(
             os.environ.get("COMETKV_CPU_KV_QUANT", cometkv_cpu_kv_quant)
         )
-        # Retrieval selector: "asym_n8" (asymmetric scoring over a 16B/token signature:
-        # 112 sign bits + 8-bit query-centering code + 8-bit log-norm).
+        # Retrieval selector: "asym_n8" (asymmetric scoring over 120 sign bits + 8-bit log-norm
+        # in the same 16B/token signature).
         _config[attn_type]["sig_selector"] = str(
             os.environ.get("COMETKV_SELECTOR", _config[attn_type].get("sig_selector", cometkv_selector))
         )
@@ -178,34 +179,33 @@ def generate_config(
             os.environ.get("COMETKV_FULL_RECOMPUTE_INTERVAL",
                            _config[attn_type].get("full_recompute_interval", cometkv_full_recompute_interval))
         )
-        # Sampled tail (paper defaults; every key has an environment override):
-        # sample_mode (COMETKV_SAMPLE_MODE): fraction -> m = min(floor(sample_frac * K_t), sample_max_m),
-        #   no tail if m < sample_min_m; size -> m = min(sample_size, sample_max_m); off -> no tail.
-        # tail_in_budget (env COMETKV_TAIL_IN_BUDGET=0/1, default 1 = paper): the m draws count
-        # against rho (head = K_t - m); 0 = head K_t plus m additional draws.
-        # sample_min_context (env COMETKV_SAMPLE_MIN_CONTEXT, default 32768 = paper): no tail
-        # while the visible context L_t is shorter; 0 = always.
-        _config[attn_type]["tail_in_budget"] = os.environ.get(
-            "COMETKV_TAIL_IN_BUDGET",
-            "1" if _config[attn_type].get("tail_in_budget", cometkv_tail_in_budget) else "0",
-        ) == "1"
-        _config[attn_type]["sample_min_context"] = int(os.environ.get(
-            "COMETKV_SAMPLE_MIN_CONTEXT",
-            _config[attn_type].get("sample_min_context", cometkv_sample_min_context),
-        ))
-        if "COMETKV_SAMPLE_MODE" not in os.environ and "COMETKV_SAMPLE_SIZE" in os.environ:
-            raise ValueError("COMETKV_SAMPLE_SIZE is set without COMETKV_SAMPLE_MODE; set COMETKV_SAMPLE_MODE=size "
-                             "for a fixed draw count (the default mode is fraction)")
-        for key, env, default, cast in (
-            ("sample_mode", "COMETKV_SAMPLE_MODE", cometkv_sample_mode, lambda v: str(v).lower()),
-            ("sample_frac", "COMETKV_SAMPLE_FRAC", cometkv_sample_frac, float),
-            ("sample_size", "COMETKV_SAMPLE_SIZE", cometkv_sample_size, int),
-            ("sample_max_m", "COMETKV_SAMPLE_MAX_M", cometkv_sample_max_m, int),
-            ("sample_min_m", "COMETKV_SAMPLE_MIN_M", cometkv_sample_min_m, int),
-            ("token_cache_mult", "COMETKV_TOKEN_CACHE_MULT", cometkv_token_cache_mult, float),
-            ("token_cache_round", "COMETKV_TOKEN_CACHE_ROUND", cometkv_token_cache_round, int),
-        ):
-            _config[attn_type][key] = cast(os.environ.get(env, _config[attn_type].get(key, default)))
+        from cache_hub.cometkv_opt_config import CometKVOptConfig
+        if cometkv_opt_config is not None:
+            opt_cfg = CometKVOptConfig.from_dict(cometkv_opt_config)
+        elif cometkv_legacy_v1 or cometkv_v2_opt is False:
+            opt_cfg = CometKVOptConfig.v1_baseline()
+        elif cometkv_v2_opt is True:
+            opt_cfg = CometKVOptConfig.from_env(base=CometKVOptConfig())
+        else:
+            opt_cfg = CometKVOptConfig.from_env(base=None)
+        if cometkv_metric_warping_path:
+            opt_cfg = CometKVOptConfig(**{**opt_cfg.to_dict(), "metric_warping_path": str(cometkv_metric_warping_path)})
+        _config[attn_type]["opt_config"] = opt_cfg.to_dict()
+
+        # Tail quota: v2 strict capped-quarter default derives m = min(256, K_t // 4) with H + m == K_t
+        # unless COMETKV_SAMPLE_SIZE / COMETKV_SAMPLE_FRAC is explicitly set. Legacy v1 keeps 256.
+        if "COMETKV_SAMPLE_SIZE" in os.environ:
+            _config[attn_type]["sample_size"] = int(os.environ["COMETKV_SAMPLE_SIZE"])
+        elif "COMETKV_SAMPLE_FRAC" in os.environ:
+            _config[attn_type]["sample_size"] = None
+        elif opt_cfg.any_v2_enabled() and opt_cfg.strict_capped_quarter_tail and not opt_cfg.adaptive_split and not opt_cfg.cross_head_realloc:
+            _config[attn_type]["sample_size"] = None
+        else:
+            _config[attn_type].setdefault("sample_size", 256)
+        _config[attn_type]["sample_frac"] = float(
+            os.environ.get("COMETKV_SAMPLE_FRAC",
+                           _config[attn_type].get("sample_frac", 0.0))
+        )
         _config[attn_type]["sample_tau"] = float(
             os.environ.get("COMETKV_SAMPLE_TAU", _config[attn_type].get("sample_tau", 1.0))
         )

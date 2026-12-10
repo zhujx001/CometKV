@@ -187,11 +187,7 @@ __global__ void grouped_signature_logits_kernel(
     float* logits, float* chunk_lse, int tokens, int sig_bytes, int bits,
     int projection_width, int group, int blocks, int chunk_capacity,
     int prompt_length, int block_size, int overlap,
-    float residual_scale, float bias_scale,
-    const float* qbias_lo, const float* qbias_step, int qbias_byte) {
-    // qbias_lo != nullptr: the query-centering term c = mu_q . (k - mu_block) is an 8-bit code
-    // in signature byte qbias_byte, decoded with the token's per-(row, block) range and added on
-    // the bias_scale; the index then stays 16 bytes/token.
+    float residual_scale, float bias_scale) {
     constexpr int Tile = Normalize ? 4 : 1;
     const int row = blockIdx.x;
     const int chunk = blockIdx.y;
@@ -234,7 +230,6 @@ __global__ void grouped_signature_logits_kernel(
     const int token = valid ? descending_rank_to_token(starts, ends, row, rank) : 0;
     float acc[Tile] = {};
     float norm = 0.f;
-    float qbias = 0.f;
     int epoch = 0;
     if (valid) {
         const uint8_t* sig = keys + (static_cast<size_t>(row) * tokens + token) * sig_bytes;
@@ -267,13 +262,6 @@ __global__ void grouped_signature_logits_kernel(
         const int norm_index = row * blocks + epoch;
         const int code = sig_bytes == 16 ? (words[3] >> 24) : sig[sig_bytes - 1];
         norm = __expf(norm_lo[norm_index] + code * norm_step[norm_index]);
-        if (qbias_lo != nullptr) {
-            const unsigned qcode = sig_bytes == 16
-                ? ((words[qbias_byte >> 2] >> ((qbias_byte & 3) * 8)) & 255u) : sig[qbias_byte];
-            // Same rounding as the host decode lo + code * step (separate multiply and add).
-            qbias = __fadd_rn(qbias_lo[norm_index],
-                              __fmul_rn(static_cast<float>(qcode), qbias_step[norm_index]));
-        }
     }
     #pragma unroll
     for (int h = 0; h < Tile; ++h) {
@@ -283,7 +271,6 @@ __global__ void grouped_signature_logits_kernel(
         if (valid) {
             const float offset = center_bias[(static_cast<size_t>(row) * group + head) * blocks + epoch];
             value = (2.f * acc[h] - totals[h]) * norm * residual_scale + offset * bias_scale;
-            if (qbias_lo != nullptr) value = fmaf(bias_scale, qbias, value);
             logits[(static_cast<size_t>(row) * group + head) * tokens + token] = value;
         }
         if constexpr (Normalize) {
@@ -372,13 +359,31 @@ __global__ void sampled_tail_attention_merge_kernel(
     const float clip,                             // truncated-IS cap: logit <= mean + clip; <=0 off
     const int group,
     const int m,
-    const int dim) {
+    const int dim,
+    const float* __restrict__ log_gamma = nullptr, // optional Ratio CV log(gamma) [rows] or [rows, group]
+    const int log_gamma_stride = 0,                // 0 => [rows], group => [rows, group]
+    float* __restrict__ out_exact_logits = nullptr,// optional [rows, group, m] exact BF16 tail logits for HT-EMA
+    float* __restrict__ out_tail_mass = nullptr    // optional [rows, group] exact BF16 tail weight b/(a+b) for Module E
+) {
     const int row = blockIdx.x;
     const int g = blockIdx.y;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     constexpr int n_warps = Threads >> 5;
+
+    // Fast early exit for Module E sharp heads (m_h* == 0 -> slot 0 is -1): 0 HBM traffic, 0 hash build!
+    if (sample_indices != nullptr && sample_indices[static_cast<size_t>(row) * m] < 0) {
+        if (out_exact_logits != nullptr) {
+            for (int j = tid; j < m; j += blockDim.x) {
+                out_exact_logits[(static_cast<size_t>(row) * group + g) * m + j] = -INFINITY;
+            }
+        }
+        if (out_tail_mass != nullptr && tid == 0) {
+            out_tail_mass[static_cast<size_t>(row) * group + g] = -1.f; // sentinel: no tail drawn (preserve EMA!)
+        }
+        return;
+    }
     extern __shared__ __align__(16) float st_smem[];
     float* q_s = st_smem;                          // [dim]
     float* logits = st_smem + dim;                 // [m]
@@ -440,7 +445,12 @@ __global__ void sampled_tail_attention_merge_kernel(
             }
         }
         if (masked) {
-            if (lane == 0) logits[j] = -INFINITY;
+            if (lane == 0) {
+                logits[j] = -INFINITY;
+                if (out_exact_logits != nullptr) {
+                    out_exact_logits[(static_cast<size_t>(row) * group + g) * m + j] = -INFINITY;
+                }
+            }
             continue;
         }
         const nv_bfloat16* k_ptr = k_base + static_cast<size_t>(j) * dim;
@@ -460,7 +470,11 @@ __global__ void sampled_tail_attention_merge_kernel(
             acc += __shfl_down_sync(0xffffffff, acc, off);
         }
         if (lane == 0) {
-            logits[j] = acc * scale + corr_row[j];
+            const float exact_l = acc * scale;
+            if (out_exact_logits != nullptr) {
+                out_exact_logits[(static_cast<size_t>(row) * group + g) * m + j] = exact_l;
+            }
+            logits[j] = exact_l + corr_row[j];
         }
     }
     __syncthreads();
@@ -498,7 +512,12 @@ __global__ void sampled_tail_attention_merge_kernel(
             red[33] = static_cast<float>(n);
         }
         __syncthreads();
-        if (red[33] == 0.f) return;  // All draws hit the current head: keep main unchanged.
+        if (red[33] == 0.f) {
+            if (out_tail_mass != nullptr && tid == 0) {
+                out_tail_mass[static_cast<size_t>(row) * group + g] = 0.f;
+            }
+            return;  // All draws hit the current head: keep main unchanged.
+        }
         const float cap = red[32] + clip;
         for (int j = tid; j < m; j += blockDim.x) {
             logits[j] = fminf(logits[j], cap);
@@ -524,7 +543,12 @@ __global__ void sampled_tail_attention_merge_kernel(
     __syncthreads();
     mx = red[32];
     __syncthreads();
-    if (mx == -INFINITY) return;  // Empty tail with clipping disabled.
+    if (mx == -INFINITY) {
+        if (out_tail_mass != nullptr && tid == 0) {
+            out_tail_mass[static_cast<size_t>(row) * group + g] = 0.f;
+        }
+        return;  // Empty tail with clipping disabled.
+    }
 
     // Pass 2b: exp in place + block sum.
     float part = 0.f;
@@ -545,7 +569,13 @@ __global__ void sampled_tail_attention_merge_kernel(
     }
     __syncthreads();
     const float z = red[33];
-    const float lse_t = mx + __logf(z);
+    // Module D.2 Ratio CV: adding +log(gamma) uniformly to all post-clip tail logits is
+    // mathematically identical to shifting lse_t by +log(gamma) while keeping normalized
+    // tail value weights w_r / z unchanged (synchronously scales tail numerator & denominator).
+    const float lg = (log_gamma != nullptr)
+        ? (log_gamma_stride > 0 ? log_gamma[row * log_gamma_stride + g] : log_gamma[row])
+        : 0.f;
+    const float lse_t = mx + __logf(z) + lg;
 
     // Pass 3: weighted V + in-place LSE merge; thread d owns output component d.
     const float lm = lse_main[static_cast<size_t>(row) * group + g];
@@ -553,6 +583,9 @@ __global__ void sampled_tail_attention_merge_kernel(
     const float a = __expf(lm - mmax);
     const float b = __expf(lse_t - mmax);
     const float inv_ab = 1.f / (a + b);
+    if (out_tail_mass != nullptr && tid == 0) {
+        out_tail_mass[static_cast<size_t>(row) * group + g] = b * inv_ab;
+    }
     const nv_bfloat16* v_base = tail_values + static_cast<size_t>(row) * m * dim;
     nv_bfloat16* o_ptr = out_main + (static_cast<size_t>(row) * group + g) * dim;
     if (vectorized) {
@@ -562,6 +595,7 @@ __global__ void sampled_tail_attention_merge_kernel(
         float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
         for (int j = warp; j < m; j += n_warps) {
             const float weight = logits[j];
+            if (weight == 0.f) continue;  // Skip masked / unused Module E tail slots!
             const uint2 packed = reinterpret_cast<const uint2*>(v_base + j * 128)[lane];
             const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
             const float2 v01 = __bfloat1622float2(pairs[0]);
@@ -767,6 +801,72 @@ __global__ void uva_gather_kv_rows_kernel(
             dk[i] = val;
         } else {
             dv[i - k_vecs] = val;
+        }
+    }
+}
+
+// ------------------------------------------------------------- Module E per-row recent packer
+// 16 tokens per block (256 threads = 100% active vectorized uint4 copy for dim=128)
+// + fused per_row_seqlens[row] = base_seqlens[row / kv_head] - tail_lens[row] (0 extra launches!).
+__global__ void pack_recent_at_offsets_kernel(
+    const uint16_t* __restrict__ recent_keys,     // [rows, recent_cap, dim]
+    const uint16_t* __restrict__ recent_values,   // [rows, recent_cap, dim]
+    uint16_t* __restrict__ out_keys,              // [rows, W, dim]
+    uint16_t* __restrict__ out_values,            // [rows, W, dim]
+    const int32_t* __restrict__ head_lens,        // [rows]
+    int32_t* __restrict__ cache_seqlens,          // [rows] (optional)
+    const int32_t* __restrict__ base_seqlens,     // [batch_size] (optional)
+    const int32_t* __restrict__ tail_lens,        // [rows] (optional)
+    int kv_head,
+    int rows,
+    int W,
+    int static_len,
+    int recent_len,
+    int recent_cap,
+    int dim) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= rows) return;
+
+    const int h_len = head_lens[row];
+    if (blockIdx.y == 0 && tid == 0 && cache_seqlens != nullptr) {
+        if (base_seqlens != nullptr && tail_lens != nullptr && kv_head > 0) {
+            cache_seqlens[row] = base_seqlens[row / kv_head] - tail_lens[row];
+        } else {
+            cache_seqlens[row] = static_len + h_len + recent_len;
+        }
+    }
+
+    if (dim == 128) {
+        constexpr int kVecsPerTok = 16;  // 16 * 16B = 256B = 128 bf16
+        const int local_tok = tid >> 4;  // 0..15
+        const int vec_id = tid & 15;     // 0..15
+        const int r = blockIdx.y * 16 + local_tok;
+        if (r >= recent_cap) return;
+        const int dst_tok = static_len + h_len + r;
+        if (dst_tok >= W) return;
+        const uint4* rk = reinterpret_cast<const uint4*>(recent_keys);
+        const uint4* rv = reinterpret_cast<const uint4*>(recent_values);
+        uint4* ok = reinterpret_cast<uint4*>(out_keys);
+        uint4* ov = reinterpret_cast<uint4*>(out_values);
+        const size_t src_off = (static_cast<size_t>(row) * recent_cap + r) * kVecsPerTok + vec_id;
+        const size_t dst_off = (static_cast<size_t>(row) * W + dst_tok) * kVecsPerTok + vec_id;
+        ok[dst_off] = rk[src_off];
+        ov[dst_off] = rv[src_off];
+        return;
+    }
+
+    // Generic fallback for dim != 128: 16 tokens per block
+    for (int t = 0; t < 16; ++t) {
+        const int r = blockIdx.y * 16 + t;
+        if (r >= recent_cap) break;
+        const int dst_tok = static_len + h_len + r;
+        if (dst_tok >= W) continue;
+        const size_t src_base = (static_cast<size_t>(row) * recent_cap + r) * dim;
+        const size_t dst_base = (static_cast<size_t>(row) * W + dst_tok) * dim;
+        for (int d = tid; d < dim; d += blockDim.x) {
+            out_keys[dst_base + d] = recent_keys[src_base + d];
+            out_values[dst_base + d] = recent_values[src_base + d];
         }
     }
 }

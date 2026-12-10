@@ -15,7 +15,12 @@ ext_modules = [
     CUDAExtension(
         'cometkv.CometKVSignature',
         sources=[f'{src_dir}/cometkv_signature.cu'],
-        depends=[f'{src_dir}/cometkv_signature_kernel.cuh', f'{src_dir}/cometkv_topk_kernel.cuh'],
+        depends=[
+            f'{src_dir}/cometkv_signature_kernel.cuh',
+            f'{src_dir}/cometkv_topk_kernel.cuh',
+            f'{src_dir}/cometkv_tc_score_kernel.cuh',
+            f'{src_dir}/cometkv_pps_kernel.cuh',
+        ],
         extra_compile_args=cuda_compile_args,
         extra_link_args=['-lcuda', '-lcudart'],
     ),

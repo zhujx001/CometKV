@@ -217,6 +217,7 @@ def build_cometkv_config(args: argparse.Namespace, context_len: int) -> dict[str
         cometkv_exclude_preserved_from_budget=bool(args.cometkv_exclude_preserved_from_budget),
         cometkv_stats_mode=getattr(args, "cometkv_stats_mode", "block"),
         cometkv_query_aggregation=getattr(args, "cometkv_query_aggregation", "q_sum"),
+        cometkv_legacy_v1=getattr(args, "legacy_v1", False),
     )
 
 
@@ -495,7 +496,8 @@ def build_worker_command(
     cmd.extend(bool_flag_args("quiet_model_output", bool(args.quiet_model_output), True))
     if args.per_step_latency:
         cmd.append("--per_step_latency")
-    cmd.extend(bool_flag_args("use_cuda_graph", bool(args.use_cuda_graph), True))
+    if args.use_cuda_graph:
+        cmd.append("--use_cuda_graph")
     return cmd
 
 
@@ -566,10 +568,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config_model_name", type=str, default="Llama-3.1-8B-Instruct")
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--dtype", type=str, default="bf16", choices=["fp16", "bf16"])
-    parser.add_argument("--lengths", type=str, default="16k,32k,64k,96k")
+    parser.add_argument("--lengths", type=str, default="32k,64k,96k")
     parser.add_argument("--batch_sizes", type=str, default="1,2,4")
-    parser.add_argument("--max_new_length", type=int, default=128)
-    parser.add_argument("--ignore_first_steps", type=int, default=5)
+    parser.add_argument("--max_new_length", type=int, default=256)
+    parser.add_argument("--ignore_first_steps", type=int, default=1)
     parser.add_argument("--prefill_bsz", type=int, default=1)
     parser.add_argument("--prefill_method", type=str, choices=["full", "xattn", "minfer"], default="full")
     parser.add_argument("--seed", type=int, default=2025)
@@ -592,9 +594,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--use_cuda_graph",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Decode via CUDA-graph capture/replay (default, paper protocol); --no-use_cuda_graph runs eagerly.",
+        action="store_true",
+        help="Decode via CUDA-graph capture/replay (paper steady-state TPOT protocol).",
     )
     parser = add_config_args(parser)
     parser.set_defaults(
@@ -603,7 +604,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         sig_seed=1234,
         sig_chunk_size=131072,
         cometkv_token_cache_size=1024,
-        cometkv_min_retrieval_topk=0,
+        cometkv_min_retrieval_topk=16,
     )
     args = parser.parse_args(argv)
     args.length_values = parse_token_lengths(args.lengths)

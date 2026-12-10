@@ -34,6 +34,34 @@ try:  # absent from extension builds older than the persistent tail gather
 except ImportError:
     uva_gather_kv_rows_window_persist = None
 try:
+    from cometkv import (
+        build_tempered_proposal_and_chunks_into,
+        choose_adaptive_split_and_trim_into,
+        compute_z_all_into,
+        exact_topk_prefilter_into,
+        fused_ratio_cv_log_gamma_into,
+        ht_ema_nu2_update_into,
+        ht_ols_accumulate_into,
+        pack_recent_at_offsets,
+        systematic_pps_sample_into,
+        tc_bf16_raw_dot_into,
+        tc_bf16_signature_score_into,
+        trim_head_by_split_into,
+    )
+except ImportError:
+    build_tempered_proposal_and_chunks_into = None
+    choose_adaptive_split_and_trim_into = None
+    compute_z_all_into = None
+    exact_topk_prefilter_into = None
+    fused_ratio_cv_log_gamma_into = None
+    ht_ema_nu2_update_into = None
+    ht_ols_accumulate_into = None
+    pack_recent_at_offsets = None
+    systematic_pps_sample_into = None
+    tc_bf16_raw_dot_into = None
+    tc_bf16_signature_score_into = None
+    trim_head_by_split_into = None
+try:
     from flash_attn import flash_attn_with_kvcache
 except ImportError as flash_attn_import_error:
     def flash_attn_with_kvcache(*_args, **_kwargs):
@@ -42,6 +70,8 @@ except ImportError as flash_attn_import_error:
             "Install flash-attn before running that path."
         ) from flash_attn_import_error
 from .cache import KV_Cache
+from .cometkv_opt_config import CometKVOptConfig, apply_rope_pair_symmetry
+from . import cometkv_v2_ops as v2_ops
 
 # Tail-traffic diagnostic (COMETKV_TAIL_DIAG_OUT, eager only): per layer, how many of the m sampled
 # tail fetches are duplicates within a row, land in the layer's head (masked by the merge kernel),
@@ -68,7 +98,7 @@ def _save_tail_diag():
                        "total": {n: float(acc[i].sum()) for i, n in enumerate(names)}}, f, indent=1)
 
 
-DEFAULT_MIN_RETRIEVAL_TOPK = 0
+DEFAULT_MIN_RETRIEVAL_TOPK = 16
 
 
 class cometkv_cache(KV_Cache):
@@ -107,21 +137,16 @@ class cometkv_cache(KV_Cache):
         mean_update_alpha: float = 0.0,
         norm_margin: float = 0.0,
         full_recompute_interval: int = 0,
-        sample_frac: float = 0.25,
+        sample_frac: float = 0.0,
         sample_tau: float = 1.0,
         sample_seed: int = 1234,
         stats_mode: str = "block",
         query_aggregation: str = "q_sum",
-        sample_size: int | None = 256,
+        sample_size: int | None = None,
         sig_max_retrieval_topk: int = 0,
         head_extra_tokens: int = 0,
-        tail_in_budget: bool = True,
-        sample_min_context: int = 32768,
-        sample_mode: str = "fraction",
-        token_cache_mult: float = 2.0,
-        token_cache_round: int = 8,
-        sample_max_m: int = 256,
-        sample_min_m: int = 64,
+        opt_config: CometKVOptConfig | dict | None = None,
+        metric_warping_diag: torch.Tensor | None = None,
     ) -> None:
         super().__init__(
             layer_num,
@@ -141,6 +166,38 @@ class cometkv_cache(KV_Cache):
         self.valid_start_list = valid_start
         self.max_new_length = max_new_length
 
+        # CometKV v2 modular feature flags (default: exact v1 baseline unless opt_config or
+        # COMETKV_OPT_ENABLE=1 is explicitly requested).
+        if opt_config is not None:
+            self.opt_config = CometKVOptConfig.from_dict(opt_config)
+        else:
+            self.opt_config = CometKVOptConfig.from_env(base=None)
+        self.v2_enabled = self.opt_config.any_v2_enabled()
+        self.use_soa_128bit_rabitq = bool(
+            self.opt_config.use_soa_128bit_rabitq or self.opt_config.use_tc_bf16_scorer
+        )
+        self.use_metric_warping = bool(self.opt_config.use_metric_warping)
+        self.use_tc_bf16_scorer = bool(self.opt_config.use_tc_bf16_scorer)
+        self.gqa_scoring_mode = self.opt_config.gqa_scoring_mode
+        self.use_epilogue_prefilter = bool(self.opt_config.use_epilogue_prefilter)
+        self.proposal_mode = self.opt_config.proposal_mode
+        self.nu_estimator = self.opt_config.nu_estimator
+        self.sampler_mode = self.opt_config.sampler_mode
+        self.use_ratio_cv = bool(self.opt_config.use_ratio_cv)
+        self.cross_head_realloc = bool(self.opt_config.cross_head_realloc)
+        self.adaptive_split = bool(self.opt_config.adaptive_split or self.cross_head_realloc)
+        self.elastic_offload = bool(
+            self.opt_config.elastic_offload and self.opt_config.gpu_kv_watermark_bytes > 0
+        )
+        self.gpu_kv_watermark_bytes = int(self.opt_config.gpu_kv_watermark_bytes)
+        self._elastic_dense_mode = self.elastic_offload
+        self._elastic_spilled = False
+        self._elastic_gpu_k = None
+        self._elastic_gpu_v = None
+        self._elastic_gpu_cap = 0
+        self._elastic_dense_len = 0
+        self._metric_warping_diag_input = metric_warping_diag
+
         self.static_pattern_start = static_pattern_start
         self.static_pattern_end = static_pattern_end
         self.static_pattern_total = static_pattern_start + static_pattern_end
@@ -155,16 +212,10 @@ class cometkv_cache(KV_Cache):
         self.sig_seed = int(sig_seed)
         self.sig_mode = sig_mode
         self.base_sig_token_cache_size = int(sig_token_cache_size)
-        # Token-cache capacity per (row, layer), set in _refresh_token_cache_sizes_for_temporal_reuse:
-        # COMETKV_TOKEN_CACHE_SLOTS, when set, is the exact capacity; otherwise MULT x K_t rounded up to
-        # ROUND slots (MULT <= 1: legacy 1024-rounded top-k sizing with the config floor).
-        self.token_cache_mult = float(os.environ.get("COMETKV_TOKEN_CACHE_MULT", token_cache_mult))
-        self.token_cache_round = int(os.environ.get("COMETKV_TOKEN_CACHE_ROUND", token_cache_round))
-        slots = os.environ.get("COMETKV_TOKEN_CACHE_SLOTS")
-        self.token_cache_slots = int(slots) if slots else None
-        if self.token_cache_slots is not None:
-            # Also the floor of the init-time sizing (concat-buffer bound), as before.
-            self.base_sig_token_cache_size = self.token_cache_slots
+        # COMETKV_TOKEN_CACHE_SLOTS: override the per-(row, layer) token-cache floor (config default 1024);
+        # with COMETKV_TOKEN_CACHE_MULT=1 it is the cache size whenever top-k fits in it.
+        if os.environ.get("COMETKV_TOKEN_CACHE_SLOTS"):
+            self.base_sig_token_cache_size = int(os.environ["COMETKV_TOKEN_CACHE_SLOTS"])
         self.sig_min_retrieval_topk = max(int(sig_min_retrieval_topk), 0)
         self.sig_max_retrieval_topk = int(os.environ.get("COMETKV_MAX_RETRIEVAL_TOPK", sig_max_retrieval_topk))
         if self.sig_max_retrieval_topk < 0:
@@ -255,43 +306,22 @@ class cometkv_cache(KV_Cache):
             raise ValueError("Full recompute requires stats_mode='frozen'; block statistics are immutable.")
         self._recompute_decode_counter = [0] * self.layer_num
         self.last_full_recompute_ms = 0.0
-        # Tail draw count m, decided per plan in _plan_tail_size (COMETKV_SAMPLE_MODE / sample_mode):
-        #   fraction (default): m = min(floor(SAMPLE_FRAC * K_t), SAMPLE_MAX_M); no tail if m < SAMPLE_MIN_M
-        #   size:               m = min(SAMPLE_SIZE, SAMPLE_MAX_M)
-        #   off:                no tail
-        # COMETKV_SAMPLE_SIZE used to take precedence over everything; setting it without an explicit
-        # COMETKV_SAMPLE_MODE is rejected rather than silently ignored under the fraction default.
-        mode_env = os.environ.get("COMETKV_SAMPLE_MODE")
-        if mode_env is None and "COMETKV_SAMPLE_SIZE" in os.environ:
-            raise ValueError("COMETKV_SAMPLE_SIZE is set without COMETKV_SAMPLE_MODE; set COMETKV_SAMPLE_MODE=size "
-                             "for a fixed draw count (the default mode is fraction)")
-        self.sample_mode = str(mode_env if mode_env is not None else sample_mode).lower()
-        if self.sample_mode not in ("fraction", "size", "off"):
-            raise ValueError(f"COMETKV_SAMPLE_MODE / sample_mode must be fraction, size or off, got {self.sample_mode!r}")
-        self.sample_size = int(os.environ.get("COMETKV_SAMPLE_SIZE", 256 if sample_size is None else sample_size))
-        if self.sample_size < 0:
-            raise ValueError(f"COMETKV_SAMPLE_SIZE / sample_size must be nonnegative, got {self.sample_size}")
+        # Tail draws are ADDITIONAL to the deterministic head budget. Fixed sample_size
+        # takes precedence; legacy sample_frac derives an additional count from head k.
+        # An explicit FRAC environment override still works for older launch scripts.
+        if "COMETKV_SAMPLE_SIZE" in os.environ:
+            sample_size = int(os.environ["COMETKV_SAMPLE_SIZE"])
+        elif "COMETKV_SAMPLE_FRAC" in os.environ:
+            sample_size = None
+        self.sample_size = None if sample_size is None else int(sample_size)
+        if self.sample_size is not None and self.sample_size < 0:
+            raise ValueError("sample_size must be nonnegative (0 disables sampling)")
         self.sample_frac = float(os.environ.get("COMETKV_SAMPLE_FRAC", sample_frac))
-        if not 0.0 <= self.sample_frac < 1.0:
-            raise ValueError(f"COMETKV_SAMPLE_FRAC / sample_frac must be in [0, 1), got {self.sample_frac}")
         self.sample_tau = float(os.environ.get("COMETKV_SAMPLE_TAU", sample_tau))
         self.sample_seed = int(os.environ.get("COMETKV_SAMPLE_SEED", sample_seed))
+        assert 0.0 <= self.sample_frac < 1.0, "sample_frac must be in [0, 1)"
         assert self.sample_tau > 0.0, "sample_tau must be positive"
-        # Tail accounting (COMETKV_TAIL_IN_BUDGET, default 1 = paper Sec. V-A): the m draws count
-        # against rho, so the head holds K_t - m records and a step reads K_t = floor(rho * L_t)
-        # retrieved records in total. If K_t <= m the head would be empty, so that plan runs
-        # head-only with K_t. 0 restores the earlier protocol: head K_t plus m additional draws.
-        tail_flag = os.environ.get("COMETKV_TAIL_IN_BUDGET")
-        if tail_flag is not None and tail_flag not in ("0", "1"):
-            raise ValueError(f"COMETKV_TAIL_IN_BUDGET must be 0 or 1, got {tail_flag!r}")
-        self.tail_in_budget = bool(tail_in_budget) if tail_flag is None else tail_flag == "1"
-        # Sampling threshold (COMETKV_SAMPLE_MIN_CONTEXT, default 32768 = paper "from a 32K context
-        # onward"): plans whose visible context L_t is shorter run head-only. 0 = always sample.
-        self.sample_min_context = int(os.environ.get("COMETKV_SAMPLE_MIN_CONTEXT", sample_min_context))
-        if self.sample_min_context < 0:
-            raise ValueError(
-                f"COMETKV_SAMPLE_MIN_CONTEXT / sample_min_context must be nonnegative, got {self.sample_min_context}")
-        if self.sample_mode != "off":
+        if self.sample_frac > 0.0 or (self.sample_size or 0) > 0:
             # Both score variants support the tail proposal: calibrated log probabilities
             # for mean_prob, auto-standardized projection scores for legacy q_sum.
             assert self.selector_mode in ("asym_n8",), (
@@ -315,6 +345,8 @@ class cometkv_cache(KV_Cache):
         # every J-th layer and reused in between. All layers share a full-support proposal;
         # the merge kernel removes each current layer's head from its tail contributions.
         self.sample_stride = max(1, int(os.environ.get("COMETKV_SAMPLE_STRIDE", "8")))
+        if self.opt_config.sample_stride_override > 0:
+            self.sample_stride = int(self.opt_config.sample_stride_override)
         # Tail-only proposal (COMETKV_SAMPLE_EXCLUDE_HEAD, default 1): the softmax part of the proposal
         # excludes the owner layer's head (already exact), so draws are not spent on head tokens the
         # merge kernel masks. The uniform mix keeps full support for the other layers of the stride
@@ -340,10 +372,21 @@ class cometkv_cache(KV_Cache):
                                "uva_gather_kv_rows_window_persist (rebuild library/cometkv)")
         # Hard cap on raw draws. The BF16 CPU path bypasses the token cache, so each
         # additional slot reads KV across all layers regardless of head cache hit rate.
-        self.sample_max_m = max(1, int(os.environ.get("COMETKV_SAMPLE_MAX_M", sample_max_m)))
-        # Fraction mode only: a derived m below this many draws disables the tail (too few draws for
-        # a stable estimate). Size mode uses SAMPLE_SIZE as given, still capped by SAMPLE_MAX_M.
-        self.sample_min_m = max(0, int(os.environ.get("COMETKV_SAMPLE_MIN_M", sample_min_m)))
+        self.sample_max_m = max(1, int(os.environ.get("COMETKV_SAMPLE_MAX_M", "256")))
+        if self.sample_size is not None and self.sample_size > self.sample_max_m:
+            self.sample_max_m = int(self.sample_size)
+        if self.v2_enabled:
+            if "COMETKV_SAMPLE_UNIFORM_MIX" not in os.environ:
+                self.sample_uniform_mix = float(self.opt_config.defensive_eps)
+            if "COMETKV_SAMPLE_CLIP" not in os.environ:
+                self.sample_clip = float(self.opt_config.tail_clip_delta)
+            if self.cross_head_realloc:
+                self.sample_max_m = max(self.sample_max_m, int(round(256 * self.opt_config.cross_head_realloc_max_mult)))
+            elif self.adaptive_split:
+                self.sample_max_m = max(self.sample_max_m, max(self.opt_config.split_candidates))
+        # Legacy fraction-derived counts retain their minimum-size guard. Explicit sizes
+        # (including 32) bypass this heuristic, but still respect the hard maximum above.
+        self.sample_min_m = max(0, int(os.environ.get("COMETKV_SAMPLE_MIN_M", "64")))
         self._sample_chunk = 512   # two-level inverse-CDF sampling chunk width
         self.active_sample_len_host = 0
         self._sample_state = {}     # device str -> exact-size sampling buffers (rebuilt on m change)
@@ -372,7 +415,7 @@ class cometkv_cache(KV_Cache):
         self.sig_token_cache_layer_sizes = self._recommended_initial_token_cache_layer_sizes()
         self.sig_token_cache_size = max(self.sig_token_cache_layer_sizes)
         # Concat-buffer sparse-width bound (~1x max_topk, the legacy token-cache size). Captured
-        # here because sig_token_cache_size itself is later resized to mult x K_t for temporal reuse
+        # here because sig_token_cache_size itself may later grow to ~4x topk for temporal reuse
         # (_refresh_token_cache_sizes_for_temporal_reuse) and must not inflate concat storage.
         self.concat_sparse_capacity_bound = self.sig_token_cache_size
         self.sig_block_capacity = (
@@ -397,51 +440,20 @@ class cometkv_cache(KV_Cache):
         self.layer_visible_lengths = torch.zeros((self.layer_num, self.batch_size), dtype=torch.int32, device=self.primary_device)
 
         rounded_length = self._round_up(self.max_length, 8)
+        self.rounded_length = rounded_length
         # Flatten batch/head rows so prefill D2H writes land in contiguous pinned memory.
         cpu_kv_dtype = torch.int8 if self.quantize_cpu_kv else self.dtype
-        self.cpu_kv_cache = [
-            torch.empty(
-                (self.batch_groups, self.retrieval_capacity, 2, self.head_dim),
-                dtype=cpu_kv_dtype,
-                device=self.layer_mapping[str(ldx)] if self.kv_on_gpu else "cpu",
-                pin_memory=False if self.kv_on_gpu else True,
-            ).contiguous()
-            for ldx in range(self.layer_num)
-        ]
-        self.cpu_key_cache = [cache[:, :, 0, :] for cache in self.cpu_kv_cache]
-        self.cpu_value_cache = [cache[:, :, 1, :] for cache in self.cpu_kv_cache]
-        if self.quantize_cpu_kv:
-            # Per-channel K scale (frozen at prefill, lives on GPU; read every gather) and per-token V
-            # scale (pinned, read over UVA alongside the int8 codes on the miss path).
-            self.cpu_kv_k_scale = [
-                torch.ones(
-                    (self.batch_groups, self.head_dim),
-                    dtype=torch.float32,
-                    device=self.layer_mapping[str(ldx)],
-                ).contiguous()
-                for ldx in range(self.layer_num)
-            ]
-            self.cpu_kv_v_scale = [
-                torch.ones(
-                    (self.batch_groups, self.retrieval_capacity),
-                    dtype=torch.float32,
-                    device=self.layer_mapping[str(ldx)] if self.kv_on_gpu else "cpu",
-                    pin_memory=False if self.kv_on_gpu else True,
-                ).contiguous()
-                for ldx in range(self.layer_num)
-            ]
-        else:
-            self.cpu_kv_k_scale = None
-            self.cpu_kv_v_scale = None
-
-        self.signature_index = [
-            torch.zeros(
-                (self.batch_size, self.kv_head, rounded_length, self.sig_bytes),
-                dtype=torch.uint8,
-                device=self.layer_mapping[str(ldx)],
-            ).contiguous()
-            for ldx in range(self.layer_num)
-        ]
+        self.cpu_kv_cache = None
+        self.cpu_key_cache = None
+        self.cpu_value_cache = None
+        self.cpu_kv_k_scale = None
+        self.cpu_kv_v_scale = None
+        self.signature_index = None
+        self.soa_sign_bits = None
+        self.soa_meta = None
+        if not self._elastic_dense_mode:
+            self._allocate_cpu_kv_store(cpu_kv_dtype)
+            self._allocate_signature_storage(rounded_length)
         self._asym_scores_buffers = {}
         self._grouped_score_buffers = {}
         # Block 0 is the prompt. Centers are stored relative to its center so
@@ -486,13 +498,6 @@ class cometkv_cache(KV_Cache):
         # Default 8 (paper operating point); set 2 to restore the legacy stamp-free path.
         self.token_cache_ways = max(2, int(os.environ.get("COMETKV_TOKEN_CACHE_WAYS", "8")))
         self.token_cache_lru = self.token_cache_ways > 2
-        if self.token_cache_round < 1 or self.token_cache_round % self.token_cache_ways:
-            raise ValueError(f"COMETKV_TOKEN_CACHE_ROUND / token_cache_round ({self.token_cache_round}) must be a "
-                             f"positive multiple of the {self.token_cache_ways} cache ways")
-        if self.token_cache_slots is not None and (
-                self.token_cache_slots < self.token_cache_ways or self.token_cache_slots % self.token_cache_ways):
-            raise ValueError(f"COMETKV_TOKEN_CACHE_SLOTS ({self.token_cache_slots}) must be a positive multiple "
-                             f"of the {self.token_cache_ways} cache ways")
         self.token_cache_stamps = None
         self._token_cache_step_dev = None
         # Replacement policy for the W-way cache (requires ways > 2). "lru": evict the min-stamp
@@ -514,16 +519,7 @@ class cometkv_cache(KV_Cache):
             ]
         else:
             self.sig_key_mean = None
-        # c = mu_q . (k - mu_block) storage. 16 B/token path (8bit + block statistics, the default):
-        # the 8-bit code lives in signature byte asym_sig_bits/8 and the grouped scorer decodes it
-        # with per-(row, block) ranges, so no per-token buffer exists. fp mode (17 B ablation) and
-        # the frozen-statistics scorer keep a per-token fp32 buffer (q_bias).
-        self.q_bias = None
-        self.sig_block_qbias_lo = None
-        self.sig_block_qbias_step = None
-        self.qbias_in_signature = (self.qcenter == "8bit" and self.block_stats
-                                   and self.asym_sig_bits // 8 < self.sig_bytes - 1)
-        if self.qcenter != "off":
+        if self.qcenter != "off" and not self.use_soa_128bit_rabitq:
             if self.query_aggregation != "q_sum" or self.scorer_mode != "asym" or not self.center_keys:
                 raise ValueError("COMETKV_QCENTER requires q_sum aggregation, asym scorer and key centering")
             self.q_mean = [
@@ -531,19 +527,14 @@ class cometkv_cache(KV_Cache):
                             device=self.layer_mapping[str(ldx)])
                 for ldx in range(self.layer_num)
             ]
-            if self.qbias_in_signature:
-                self.sig_block_qbias_lo = [
-                    torch.zeros((self.batch_groups, self.sig_block_capacity), dtype=torch.float32,
-                                device=self.layer_mapping[str(ldx)])
-                    for ldx in range(self.layer_num)
-                ]
-                self.sig_block_qbias_step = [torch.ones_like(lo) for lo in self.sig_block_qbias_lo]
-            else:
-                self.q_bias = [
-                    torch.zeros((self.batch_groups, rounded_length), dtype=torch.float32,
-                                device=self.layer_mapping[str(ldx)])
-                    for ldx in range(self.layer_num)
-                ]
+            self.q_bias = [
+                torch.zeros((self.batch_groups, rounded_length), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+        else:
+            self.q_mean = None
+            self.q_bias = None
         self.base_projection = self._build_random_orth_projection()
         self.projection_dict = {}
         self.projection_t_dict = {}
@@ -552,6 +543,102 @@ class cometkv_cache(KV_Cache):
             self._projection_for(self.layer_mapping[str(ldx)])
             for ldx in range(self.layer_num)
         ]
+
+        # ---- CometKV v2 Modules A-F runtime state ----
+        self.full_orth_projection = (
+            self._build_full_orth_projection() if self.use_soa_128bit_rabitq else None
+        )
+        self._full_proj_dict = {}
+        self._full_proj_t_dict = {}
+        if self.use_soa_128bit_rabitq:
+            self.soa_mu_q_tilde = [
+                torch.zeros((self.batch_groups, self.head_dim), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+            self.soa_block_r_lo = [
+                torch.zeros((self.batch_groups, self.sig_block_capacity), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+            self.soa_block_r_step = [torch.ones_like(t) for t in self.soa_block_r_lo]
+            self.soa_block_b_lo = [
+                torch.zeros((self.batch_groups, self.sig_block_capacity), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+            self.soa_block_b_step = [torch.ones_like(t) for t in self.soa_block_b_lo]
+            self.soa_block_mean_res_norm_sq = [
+                torch.zeros((self.batch_groups, self.sig_block_capacity), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+            self.soa_block_token_counts = [
+                torch.zeros((self.sig_block_capacity,), dtype=torch.float32,
+                            device=self.layer_mapping[str(ldx)])
+                for ldx in range(self.layer_num)
+            ]
+        else:
+            self.soa_mu_q_tilde = None
+            self.soa_block_r_lo = None
+            self.soa_block_r_step = None
+            self.soa_block_b_lo = None
+            self.soa_block_b_step = None
+            self.soa_block_mean_res_norm_sq = None
+            self.soa_block_token_counts = None
+
+        # Module A.3 (#9): optional RoPE-equivariant diagonal metric warping D*
+        self.metric_diag = None
+        self.metric_inv_diag = None
+        if self.use_metric_warping:
+            self._init_metric_warping(self._metric_warping_diag_input)
+
+        # Module B (#6, #5b) & Prefilter buffers
+        self._tc_state = {}
+        self._prefilter_thresh = [
+            torch.full((self.batch_groups,), float("-inf"), dtype=torch.float32,
+                       device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ] if (self.use_tc_bf16_scorer or self.use_epilogue_prefilter) else None
+
+        # Module C (#1, #2): per-layer & per-KV-head surrogate noise variance nu^2 + HT-OLS slope state
+        self.nu2_state = [
+            torch.zeros((self.batch_groups,), dtype=torch.float32,
+                        device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.nu2_initialized = [False] * self.layer_num
+        self.ols_cov_ema = [
+            torch.zeros((self.batch_groups,), dtype=torch.float32,
+                        device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.ols_var_ema = [
+            torch.zeros((self.batch_groups,), dtype=torch.float32,
+                        device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.ols_lambda_state = [
+            torch.ones((self.batch_groups,), dtype=torch.float32,
+                       device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.ols_initialized = [False] * self.layer_num
+        self.last_lambda_star = [None] * self.layer_num
+
+        # Module E (#4): fixed total budget H_h* + m_h* == K_t diagnostics & per-row seqlens
+        self._split_state = {}
+        self.mt_true_ema = [
+            torch.full((self.batch_groups,), -1.0, dtype=torch.float32,
+                       device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.last_split_head_lens = [None] * self.layer_num
+        self.last_split_tail_lens = [None] * self.layer_num
+        self.last_split_total_k = [0] * self.layer_num
+        self._cg_per_row_seqlens = torch.zeros(
+            (self.batch_groups,), dtype=torch.int32, device=self.primary_device
+        )
 
         self.static_keys = [
             torch.zeros(
@@ -741,6 +828,362 @@ class cometkv_cache(KV_Cache):
             self.projection_t_dict[cache_key] = self.base_projection.transpose(0, 1).contiguous().to(device=device, non_blocking=True)
         return self.projection_t_dict[cache_key]
 
+    def _allocate_cpu_kv_store(self, cpu_kv_dtype=None):
+        if self.cpu_kv_cache is not None:
+            return
+        if cpu_kv_dtype is None:
+            cpu_kv_dtype = torch.int8 if self.quantize_cpu_kv else self.dtype
+        self.cpu_kv_cache = [
+            torch.empty(
+                (self.batch_groups, self.retrieval_capacity, 2, self.head_dim),
+                dtype=cpu_kv_dtype,
+                device=self.layer_mapping[str(ldx)] if self.kv_on_gpu else "cpu",
+                pin_memory=False if self.kv_on_gpu else True,
+            ).contiguous()
+            for ldx in range(self.layer_num)
+        ]
+        self.cpu_key_cache = [cache[:, :, 0, :] for cache in self.cpu_kv_cache]
+        self.cpu_value_cache = [cache[:, :, 1, :] for cache in self.cpu_kv_cache]
+        if self.quantize_cpu_kv:
+            self.cpu_kv_k_scale = [
+                torch.ones(
+                    (self.batch_groups, self.head_dim),
+                    dtype=torch.float32,
+                    device=self.layer_mapping[str(ldx)],
+                ).contiguous()
+                for ldx in range(self.layer_num)
+            ]
+            self.cpu_kv_v_scale = [
+                torch.ones(
+                    (self.batch_groups, self.retrieval_capacity),
+                    dtype=torch.float32,
+                    device=self.layer_mapping[str(ldx)] if self.kv_on_gpu else "cpu",
+                    pin_memory=False if self.kv_on_gpu else True,
+                ).contiguous()
+                for ldx in range(self.layer_num)
+            ]
+        else:
+            self.cpu_kv_k_scale = None
+            self.cpu_kv_v_scale = None
+
+    def _allocate_signature_storage(self, rounded_length: int):
+        if self.use_soa_128bit_rabitq:
+            if self.soa_sign_bits is None:
+                n_words = self.head_dim // 32
+                self.soa_sign_bits = [
+                    torch.zeros(
+                        (self.batch_groups, rounded_length, n_words),
+                        dtype=torch.uint32,
+                        device=self.layer_mapping[str(ldx)],
+                    ).contiguous()
+                    for ldx in range(self.layer_num)
+                ]
+                self.soa_meta = [
+                    torch.zeros(
+                        (self.batch_groups, rounded_length, 2),
+                        dtype=torch.uint8,
+                        device=self.layer_mapping[str(ldx)],
+                    ).contiguous()
+                    for ldx in range(self.layer_num)
+                ]
+            self.signature_index = None
+        else:
+            if self.signature_index is None:
+                self.signature_index = [
+                    torch.zeros(
+                        (self.batch_size, self.kv_head, rounded_length, self.sig_bytes),
+                        dtype=torch.uint8,
+                        device=self.layer_mapping[str(ldx)],
+                    ).contiguous()
+                    for ldx in range(self.layer_num)
+                ]
+            self.soa_sign_bits = None
+            self.soa_meta = None
+
+    def _build_full_orth_projection(self) -> torch.Tensor:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(self.sig_seed)
+        basis = torch.randn((self.head_dim, self.head_dim), generator=generator, dtype=torch.float32)
+        orth, _ = torch.linalg.qr(basis, mode="reduced")
+        # Row-major P in R^{d_h x d_h}
+        return orth.t().contiguous()
+
+    def _full_proj_for(self, device: str) -> torch.Tensor:
+        key = str(device)
+        if key not in self._full_proj_dict:
+            self._full_proj_dict[key] = self.full_orth_projection.to(key, non_blocking=True)
+        return self._full_proj_dict[key]
+
+    def _full_proj_t_for(self, device: str) -> torch.Tensor:
+        key = str(device)
+        if key not in self._full_proj_t_dict:
+            self._full_proj_t_dict[key] = (
+                self.full_orth_projection.transpose(0, 1).contiguous().to(key, non_blocking=True)
+            )
+        return self._full_proj_t_dict[key]
+
+    def set_metric_warping_diag(self, d_star: torch.Tensor) -> None:
+        """Install RoPE-equivariant diagonal warping vector d* ([L, kv_head, dim] or [kv_head, dim] or [dim])."""
+        d = d_star.detach().float()
+        if d.dim() == 1:
+            d = d.view(1, 1, self.head_dim).expand(self.layer_num, self.kv_head, self.head_dim)
+        elif d.dim() == 2:
+            d = d.unsqueeze(0).expand(self.layer_num, self.kv_head, self.head_dim)
+        assert d.shape == (self.layer_num, self.kv_head, self.head_dim), (
+            f"metric_warping_diag must match ({self.layer_num}, {self.kv_head}, {self.head_dim}), got {tuple(d.shape)}"
+        )
+        d = apply_rope_pair_symmetry(d, self.opt_config.rope_layout).clamp(0.25, 4.0)
+        self.metric_diag = []
+        self.metric_inv_diag = []
+        for ldx in range(self.layer_num):
+            dev = self.layer_mapping[str(ldx)]
+            dl = d[ldx].unsqueeze(0).expand(self.batch_size, self.kv_head, self.head_dim).reshape(
+                self.batch_groups, self.head_dim
+            ).contiguous().to(dev)
+            self.metric_diag.append(dl)
+            self.metric_inv_diag.append((1.0 / dl).contiguous())
+
+    def _init_metric_warping(self, diag_tensor: torch.Tensor | None) -> None:
+        if diag_tensor is not None:
+            self.set_metric_warping_diag(diag_tensor)
+            return
+        path = self.opt_config.metric_warping_path
+        if path and os.path.isfile(path):
+            loaded = torch.load(path, map_location="cpu")
+            d_star = loaded["d_star"] if isinstance(loaded, dict) and "d_star" in loaded else loaded
+            self.set_metric_warping_diag(d_star)
+            return
+        # Default identity warping if enabled without an explicit calibration vector yet
+        self.set_metric_warping_diag(torch.ones((self.head_dim,), dtype=torch.float32))
+
+    def _build_soa_signatures(
+        self,
+        key_vectors: torch.Tensor,
+        layer_idx: int,
+        row_start: int = 0,
+        freeze_mean: bool = True,
+        block_idx: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Module A (#5, #9): Build SoA 128-bit sign_bits + 2-byte meta (r_tilde, b_i) + block stats."""
+        device = self.layer_mapping[str(layer_idx)]
+        proj_t = self._full_proj_t_for(device)
+        rows, valid_length, _ = key_vectors.shape
+        row_end = row_start + rows
+        new_block = self.block_stats and block_idx > 0
+        if not 0 <= block_idx < self.sig_block_capacity:
+            raise ValueError("Signature block exceeds preallocated capacity")
+
+        mu = None
+        if self.center_keys:
+            mu_slice = self.sig_key_mean[layer_idx][row_start:row_end]
+            if new_block:
+                mu = (
+                    key_vectors.float().mean(dim=1, keepdim=True)
+                    if self.stats_mode == "block"
+                    else mu_slice.unsqueeze(1)
+                )
+                self.sig_block_centers[layer_idx][row_start:row_end, block_idx].copy_(
+                    mu.squeeze(1) - mu_slice
+                )
+            elif freeze_mean:
+                accum = torch.zeros((rows, self.head_dim), dtype=torch.float32, device=key_vectors.device)
+                for cs in range(0, valid_length, self.prefill_signature_chunk_size):
+                    ce = min(valid_length, cs + self.prefill_signature_chunk_size)
+                    accum += key_vectors[:, cs:ce, :].float().sum(dim=1)
+                mu_slice.copy_(accum / max(valid_length, 1))
+            if mu is None:
+                mu = mu_slice.unsqueeze(1)
+
+        centered = key_vectors.float() - mu if mu is not None else key_vectors.float()
+        mu_q_tilde = self.soa_mu_q_tilde[layer_idx][row_start:row_end] if self.center_keys else None
+        d_diag = (
+            self.metric_diag[layer_idx][row_start:row_end]
+            if (self.use_metric_warping and self.metric_diag is not None)
+            else None
+        )
+        encoded = v2_ops.encode_soa_128bit_rabitq(
+            centered_keys=centered,
+            proj_t=proj_t,
+            mu_q_tilde=mu_q_tilde,
+            metric_diag=d_diag,
+            norm_margin=self.norm_margin,
+            chunk_size=self.prefill_signature_chunk_size,
+        )
+        self.soa_block_r_lo[layer_idx][row_start:row_end, block_idx].copy_(encoded["r_lo"])
+        self.soa_block_r_step[layer_idx][row_start:row_end, block_idx].copy_(encoded["r_step"])
+        self.soa_block_b_lo[layer_idx][row_start:row_end, block_idx].copy_(encoded["b_lo"])
+        self.soa_block_b_step[layer_idx][row_start:row_end, block_idx].copy_(encoded["b_step"])
+        self.soa_block_mean_res_norm_sq[layer_idx][row_start:row_end, block_idx].copy_(
+            encoded["mean_res_norm_sq"]
+        )
+        self.soa_block_token_counts[layer_idx][block_idx] = float(valid_length)
+        return encoded["sign_bits"], encoded["meta"]
+
+    def _global_mean_res_norm_sq(self, layer_idx: int) -> torch.Tensor:
+        """Weighted average of per-block mean(||k_i - mu_e||_2^2) across active blocks for nu_0^2."""
+        active = self.sig_active_blocks[layer_idx]
+        counts = self.soa_block_token_counts[layer_idx][:active]
+        total = counts.sum().clamp_min(1.0)
+        vals = self.soa_block_mean_res_norm_sq[layer_idx][:, :active]
+        return (vals * counts.unsqueeze(0)).sum(dim=1) / total
+
+    def _tc_state_for(self, device, group: int):
+        key = (str(device), int(group))
+        st = self._tc_state.get(key)
+        if st is None:
+            rows = self.batch_groups
+            tokens = self.rounded_length
+            pf_cap = max(8192, min(tokens, max(8 * self.concat_sparse_capacity_bound, tokens // 4)))
+            st = {
+                "pool_sum_l": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "pool_sum_l2": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "pool_max_ord": torch.zeros((rows,), dtype=torch.int32, device=device),
+                "pool_count": torch.zeros((rows,), dtype=torch.int32, device=device),
+                "pool_stats": torch.zeros((rows, 4), dtype=torch.float32, device=device),
+                "sigma2": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "l_max": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "block_stats": torch.empty((rows, max(1, (tokens + 1023) // 1024), 5), dtype=torch.float32, device=device),
+                "z_all": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "z_all_temp": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "z_all_valid_layer": -1,
+                "q_mu0": torch.zeros((rows, group), dtype=torch.float32, device=device),
+                "q_mu0_all": torch.zeros((rows, self.group_size), dtype=torch.float32, device=device),
+                "head_logits": torch.full((rows, group, tokens), float("-inf"), dtype=torch.float32, device=device)
+                if group > 1 else None,
+                "prefilter_ids": torch.empty((rows, pf_cap), dtype=torch.int32, device=device),
+                "prefilter_count": torch.zeros((rows,), dtype=torch.int32, device=device),
+            }
+            self._tc_state[key] = st
+        return st
+
+    def _split_state_for(self, device):
+        key = str(device)
+        st = self._split_state.get(key)
+        if st is None:
+            rows = self.batch_groups
+            n_win = max(1, (self.layer_num + self.sample_stride - 1) // self.sample_stride)
+            cands = sorted({int(c) for c in self.opt_config.split_candidates})
+            st = {
+                "head_lens": torch.zeros((rows,), dtype=torch.int32, device=device),
+                "tail_lens": torch.zeros((rows,), dtype=torch.int32, device=device),
+                "win_head_lens": [torch.zeros((rows,), dtype=torch.int32, device=device) for _ in range(n_win)],
+                "win_tail_lens": [torch.zeros((rows,), dtype=torch.int32, device=device) for _ in range(n_win)],
+                "cands": torch.tensor(cands, dtype=torch.int32, device=device),
+                "total_k": 0,
+            }
+            self._split_state[key] = st
+        return st
+
+    def _total_kv_bytes_for_len(self, seq_len: int) -> int:
+        dtype_size = torch.tensor([], dtype=self.dtype).element_size()
+        return int(self.layer_num) * int(self.batch_groups) * int(seq_len) * 2 * int(self.head_dim) * int(dtype_size)
+
+    def _ensure_elastic_gpu_pool(self, min_cap: int):
+        if self._elastic_gpu_k is not None and self._elastic_gpu_cap >= min_cap:
+            return
+        dtype_size = torch.tensor([], dtype=self.dtype).element_size()
+        bytes_per_tok = max(1, self.layer_num * self.batch_groups * 2 * self.head_dim * dtype_size)
+        watermark_cap = max(min_cap, min(self.max_length, self.gpu_kv_watermark_bytes // bytes_per_tok + 16))
+        cap = min(self.max_length, max(min_cap, watermark_cap))
+        self._elastic_gpu_k = [
+            torch.empty(
+                (self.batch_size, cap, self.kv_head, self.head_dim),
+                dtype=self.dtype,
+                device=self.layer_mapping[str(ldx)],
+            )
+            for ldx in range(self.layer_num)
+        ]
+        self._elastic_gpu_v = [
+            torch.empty(
+                (self.batch_size, cap, self.kv_head, self.head_dim),
+                dtype=self.dtype,
+                device=self.layer_mapping[str(ldx)],
+            )
+            for ldx in range(self.layer_num)
+        ]
+        self._elastic_gpu_cap = cap
+
+    def _elastic_spill_all_layers_to_offload(self):
+        """Module F (#7): One-time async spill from GPU dense KV pool to CPU pinned + single-pass signature encode."""
+        if not self._elastic_dense_mode:
+            return
+        cur_len = int(self._elastic_dense_len)
+        self._allocate_cpu_kv_store()
+        self._allocate_signature_storage(self.rounded_length)
+
+        prompt_len = int(self.lockstep_prompt_length_host)
+        decode_done = max(cur_len - prompt_len, 0)
+        for ldx in range(self.layer_num):
+            dev = self.layer_mapping[str(ldx)]
+            with self._cuda_device_guard(dev):
+                # [bsz, cur_len, kv_head, dim] -> [batch_groups, cur_len, dim]
+                k_all = self._elastic_gpu_k[ldx][:, :cur_len].transpose(1, 2).reshape(
+                    self.batch_groups, cur_len, self.head_dim
+                ).contiguous()
+                v_all = self._elastic_gpu_v[ldx][:, :cur_len].transpose(1, 2).reshape(
+                    self.batch_groups, cur_len, self.head_dim
+                ).contiguous()
+                k_4d = k_all.view(self.batch_size, self.kv_head, cur_len, self.head_dim)
+                v_4d = v_all.view(self.batch_size, self.kv_head, cur_len, self.head_dim)
+
+                if self.quantize_cpu_kv:
+                    self._freeze_k_per_channel_scale(ldx, 0, k_all[:, :prompt_len])
+                    self._quantize_kv_into_cpu(ldx, 0, 0, k_all, v_all)
+                elif self.kv_on_gpu:
+                    self._interleave_kv_into_gpu_store(ldx, 0, 0, k_all, v_all)
+                else:
+                    copy_interleaved_kv_to_cpu(k_all, v_all, self.cpu_kv_cache[ldx], 0, 0)
+
+                # Populate static sink + prompt_recent
+                sink_end = min(prompt_len, self.static_pattern_start)
+                pr_start = max(sink_end, prompt_len - self.static_pattern_end)
+                pr_count = max(prompt_len - pr_start, 0)
+                if sink_end > 0:
+                    self.static_keys[ldx][:, :, :sink_end, :].copy_(k_4d[:, :, :sink_end, :])
+                    self.static_values[ldx][:, :, :sink_end, :].copy_(v_4d[:, :, :sink_end, :])
+                if pr_count > 0:
+                    dst_s = self.static_pattern_start
+                    self.prompt_recent_keys[ldx][:, :, :pr_count, :].copy_(k_4d[:, :, pr_start:prompt_len, :])
+                    self.prompt_recent_values[ldx][:, :, :pr_count, :].copy_(v_4d[:, :, pr_start:prompt_len, :])
+                    self.static_keys[ldx][:, :, dst_s:dst_s + pr_count, :].copy_(k_4d[:, :, pr_start:prompt_len, :])
+                    self.static_values[ldx][:, :, dst_s:dst_s + pr_count, :].copy_(v_4d[:, :, pr_start:prompt_len, :])
+
+                # Populate decode_hot with any decode tokens generated while in dense mode
+                if decode_done > 0:
+                    w_start = self._fixed_prompt_local_window_start(decode_done)
+                    hot_len = min(decode_done - w_start, self._fixed_prompt_local_recent_capacity())
+                    if hot_len > 0:
+                        s_tok = prompt_len + w_start
+                        self.decode_hot_keys[ldx][:, :, :hot_len, :].copy_(k_4d[:, :, s_tok:s_tok + hot_len, :])
+                        self.decode_hot_values[ldx][:, :, :hot_len, :].copy_(v_4d[:, :, s_tok:s_tok + hot_len, :])
+
+                # Single-pass signature encoding of all historical tokens [0:cur_len]
+                if self.use_soa_128bit_rabitq:
+                    sb, mt = self._build_soa_signatures(k_all, ldx, row_start=0, freeze_mean=True, block_idx=0)
+                    self.soa_sign_bits[ldx][:, :cur_len, :].copy_(sb)
+                    self.soa_meta[ldx][:, :cur_len, :].copy_(mt)
+                else:
+                    packed = self._build_prefill_signatures(k_all, ldx, row_start=0, freeze_norm_scale=True, block_idx=0)
+                    self.signature_index[ldx][:, :, :cur_len, :].copy_(
+                        packed.view(self.batch_size, self.kv_head, cur_len, self.sig_bytes)
+                    )
+                    if self.qcenter != "off" and self._last_qbias is not None:
+                        self.q_bias[ldx][:, :cur_len].copy_(self._last_qbias)
+
+        # Release dense GPU KV pool so the freed VRAM directly backs the 8-Way GPU Token Cache!
+        self._elastic_gpu_k = None
+        self._elastic_gpu_v = None
+        self._elastic_gpu_cap = 0
+        torch.cuda.synchronize()
+        self._elastic_dense_mode = False
+        self._elastic_spilled = True
+        self.use_static_prompt_retrieval = self._can_use_static_prompt_retrieval()
+        self._allocate_token_cache()
+        if self.range_starts_buffer is None:
+            self._allocate_decode_buffers()
+        self._initialize_static_prompt_retrieval()
+        self._update_retrieval_plan(self.visible_lengths)
+
     @staticmethod
     def _pack_signature_bits(bits: torch.Tensor):
         bit_groups = bits.view(*bits.shape[:-1], -1, 8)
@@ -756,23 +1199,12 @@ class cometkv_cache(KV_Cache):
         )
         return packed.contiguous()
 
-    def _block0_stat_span(self, prompt_length: int):
-        """[start, end) of the tokens that define the block-0 statistics: the prompt minus the sink.
-        The sink stays on GPU and is never retrieved; the prompt's recent tokens become retrieval
-        candidates at the first window slide with their block-0 signatures, so they must lie
-        inside the block-0 quantization ranges. Falls back to the whole prompt if only sink."""
-        sink_end = min(prompt_length, self.static_pattern_start)
-        return (sink_end, prompt_length) if prompt_length > sink_end else (0, prompt_length)
-
     def _build_prefill_signatures(self, key_vectors: torch.Tensor, layer_idx: int,
                                   row_start: int = 0, freeze_norm_scale: bool = True,
-                                  block_idx: int = 0, stat_span=None):
-        """Encode keys into packed signatures. stat_span = [start, end) of the tokens whose
-        statistics define the block (key mean, log-norm and c ranges); None = every token."""
+                                  block_idx: int = 0):
         projection_t = self._projection_t_for(self.layer_mapping[str(layer_idx)])
         rows, valid_length, _ = key_vectors.shape
         row_end = row_start + rows
-        stat_start, stat_end = stat_span if stat_span is not None else (0, valid_length)
         new_block = self.block_stats and block_idx > 0
         if not 0 <= block_idx < self.sig_block_capacity:
             raise ValueError("Signature block exceeds preallocated capacity")
@@ -792,13 +1224,12 @@ class cometkv_cache(KV_Cache):
                     mu.squeeze(1) - mu_slice
                 )
             elif freeze_norm_scale:
-                # Freeze the per-row key mean from the block-0 span (chunked to bound the fp32
-                # transient).
+                # Freeze the per-row key mean from the prompt (chunked to bound the fp32 transient).
                 accum = torch.zeros((rows, self.head_dim), dtype=torch.float32, device=key_vectors.device)
-                for chunk_start in range(stat_start, stat_end, self.prefill_signature_chunk_size):
-                    chunk_end = min(stat_end, chunk_start + self.prefill_signature_chunk_size)
+                for chunk_start in range(0, valid_length, self.prefill_signature_chunk_size):
+                    chunk_end = min(valid_length, chunk_start + self.prefill_signature_chunk_size)
                     accum += key_vectors[:, chunk_start:chunk_end, :].float().sum(dim=1)
-                mu_slice.copy_(accum / max(stat_end - stat_start, 1))
+                mu_slice.copy_(accum / max(valid_length, 1))
             if mu is None:
                 mu = mu_slice.unsqueeze(1)
         for chunk_start in range(0, valid_length, self.prefill_signature_chunk_size):
@@ -826,8 +1257,8 @@ class cometkv_cache(KV_Cache):
             if freeze_norm_scale or new_block:
                 # Each sealed block retains its own scale; frozen mode reuses the prompt scale.
                 # Optional margin widens the range on each side before quantization.
-                lo_vals = log_norms[:, stat_start:stat_end].min(dim=1).values
-                hi_vals = log_norms[:, stat_start:stat_end].max(dim=1).values
+                lo_vals = log_norms.min(dim=1).values
+                hi_vals = log_norms.max(dim=1).values
                 if self.norm_margin > 0:
                     span = (hi_vals - lo_vals).clamp_min(1e-6)
                     lo_vals = lo_vals - self.norm_margin * span
@@ -840,37 +1271,14 @@ class cometkv_cache(KV_Cache):
                 self.sig_block_norm_lo[layer_idx][row_start:row_end, 0].copy_(lo)
                 self.sig_block_norm_step[layer_idx][row_start:row_end, 0].copy_(step)
         if self.qcenter == "8bit":
-            q_lo = qbias[:, stat_start:stat_end].min(dim=1, keepdim=True).values
-            q_step = ((qbias[:, stat_start:stat_end].max(dim=1, keepdim=True).values - q_lo)
-                      / 255.0).clamp_min(1e-8)
+            q_lo = qbias.min(dim=1, keepdim=True).values
+            q_step = ((qbias.max(dim=1, keepdim=True).values - q_lo) / 255.0).clamp_min(1e-8)
             q_code = torch.round((qbias - q_lo) / q_step).clamp(0, 255)
             if self.asym_sig_bits // 8 < self.sig_bytes - 1:
                 packed[..., self.asym_sig_bits // 8] = q_code.to(torch.uint8)
-            if self.qbias_in_signature:
-                # The scorer decodes lo + code * step from the signature byte itself.
-                self.sig_block_qbias_lo[layer_idx][row_start:row_end, block_idx].copy_(q_lo.squeeze(1))
-                self.sig_block_qbias_step[layer_idx][row_start:row_end, block_idx].copy_(q_step.squeeze(1))
             qbias = q_lo + q_code * q_step       # the value the scorer sees (decoded code)
-        # Per-token copy only for the fp32-buffer path (fp mode / frozen statistics).
-        self._last_qbias = qbias if self.q_bias is not None else None
+        self._last_qbias = qbias if self.qcenter != "off" else None
         return packed
-
-    def _qbias_from_signatures(self, layer_idx: int) -> torch.Tensor:
-        """c values the 16 B/token scorer decodes from the signatures, [rows, tokens] (diagnostics)."""
-        if not self.qbias_in_signature:
-            raise RuntimeError("c is not stored in the signature (qcenter must be 8bit with block statistics)")
-        rows = self.batch_groups
-        codes = self.signature_index[layer_idx].view(rows, -1, self.sig_bytes)[..., self.asym_sig_bits // 8]
-        tokens = torch.arange(codes.size(1), device=codes.device)
-        prompt = int(self.lockstep_prompt_length_host)
-        epoch = torch.where(
-            tokens < prompt, torch.zeros_like(tokens),
-            1 + torch.div(tokens - prompt + self._fixed_prompt_local_recent_overlap(),
-                          self._fixed_prompt_local_slide_stride(), rounding_mode="floor"),
-        ).clamp_(max=self.sig_block_capacity - 1).expand(rows, -1)
-        lo = self.sig_block_qbias_lo[layer_idx].gather(1, epoch)
-        step = self.sig_block_qbias_step[layer_idx].gather(1, epoch)
-        return lo + codes.float() * step
 
     def _full_recompute_stats(self, layer_idx: int, token_end: int):
         """Recompute μ, norm range from ALL keys in the retrieval index [0:token_end], then
@@ -1079,42 +1487,25 @@ class cometkv_cache(KV_Cache):
         return (fit // 1024) * 1024 if fit else 0
 
     def _refresh_token_cache_sizes_for_temporal_reuse(self):
-        """Size the token cache to mult x K_t records per (row, layer) — paper: 2K_t, the default
-        COMETKV_TOKEN_CACHE_MULT=2 — so the cross-step selection overlap turns into UVA-gather
-        hits. K_t is the largest length-based budget floor(rho * L_t) of the request (prompt plus
-        max_new_length), since the cache is allocated once; the size is rounded up to
-        COMETKV_TOKEN_CACHE_ROUND slots. Called at prepare_cache time — after prefill (weights/signatures/retrieval
-        store are all allocated, so memory_allocated is an honest floor) and before the decode
-        buffers. If residual VRAM cannot hold it, the cache shrinks to what fits (never below
-        the init-time ~1x-topk rule) and a warning is printed. COMETKV_TOKEN_CACHE_MULT<=1
-        restores the legacy 1024-rounded top-k sizing. COMETKV_TOKEN_CACHE_ROUND sets the rounding
-        granularity (default 8 = one set; 1024 = the legacy granularity); COMETKV_TOKEN_CACHE_SLOTS
-        fixes the capacity outright."""
-        fit = self._token_cache_capacity_fitting_free_memory()
-        if self.token_cache_slots is not None:
-            size = self.token_cache_slots
-            if size > fit:
-                print(f"CometKV warning: COMETKV_TOKEN_CACHE_SLOTS={size} exceeds the {fit} slots that fit "
-                      f"in residual VRAM", flush=True)
-            self.sig_token_cache_layer_sizes = [size for _ in range(self.layer_num)]
-            self.sig_token_cache_size = size
-            return
-        mult = self.token_cache_mult
+        """Resize the token cache to ~mult x topk (default 4x) so the cross-step selection
+        overlap (~70% at 4%-8% budgets) turns into UVA-gather hits. Called at prepare_cache
+        time — after prefill (weights/signatures/retrieval store are all allocated, so
+        memory_allocated is an honest floor) and before the decode buffers. Capacity is
+        capped by residual VRAM; the floor is the init-time ~1x-topk rule. A/B escape:
+        COMETKV_TOKEN_CACHE_MULT=1 restores the legacy sizing."""
+        mult = float(os.environ.get("COMETKV_TOKEN_CACHE_MULT", "4.0"))
         if mult <= 1.0:
             return
-        visible_length = self._max_initial_prompt_length() + max(int(self.max_new_length), 0)
-        max_budget = self._compute_topk(
-            self._static_retrieval_length_for_prompt(visible_length),
-            preserved_length=self._static_preserved_length_for_prompt(visible_length),
-            visible_length=visible_length,
+        base_size = self._recommended_initial_token_cache_size()
+        prompt_length = self._max_initial_prompt_length()
+        max_topk = self._compute_topk(
+            self._static_retrieval_length_for_prompt(prompt_length),
+            preserved_length=self._static_preserved_length_for_prompt(prompt_length),
+            visible_length=prompt_length,
         )
-        desired = self._round_up(max(math.ceil(max_budget * mult), 1), self.token_cache_round)
-        if desired <= fit:
-            size = desired
-        else:
-            size = max(fit, self._recommended_initial_token_cache_size())
-            print(f"CometKV warning: token cache wants {desired} slots ({mult:g} x K_t, K_t={max_budget}) "
-                  f"but residual VRAM fits {fit}; using {size}", flush=True)
+        desired = self._round_up(int(max_topk * mult), 1024)
+        fit = self._token_cache_capacity_fitting_free_memory()
+        size = max(base_size, min(desired, fit))
         self.sig_token_cache_layer_sizes = [size for _ in range(self.layer_num)]
         self.sig_token_cache_size = size
 
@@ -1433,6 +1824,40 @@ class cometkv_cache(KV_Cache):
         device = self.layer_mapping[str(layer_idx)]
         row_start = start_bdx * self.kv_head
         row_end = end_bdx * self.kv_head
+
+        # Module F (#7): Elastic VRAM watermark check during prefill.
+        if self._elastic_dense_mode:
+            if layer_idx == 0 and start_bdx == 0:
+                if self._total_kv_bytes_for_len(valid_length) > self.gpu_kv_watermark_bytes:
+                    self._elastic_dense_mode = False
+                    self._allocate_cpu_kv_store()
+                    self._allocate_signature_storage(self.rounded_length)
+                else:
+                    self._ensure_elastic_gpu_pool(valid_length)
+            if self._elastic_dense_mode:
+                k_val = key_states[:, valid_start:valid_start + valid_length]
+                v_val = value_states[:, valid_start:valid_start + valid_length]
+                self._elastic_gpu_k[layer_idx][start_bdx:end_bdx, :valid_length].copy_(k_val)
+                self._elastic_gpu_v[layer_idx][start_bdx:end_bdx, :valid_length].copy_(v_val)
+                if self.use_soa_128bit_rabitq and self.soa_mu_q_tilde is not None:
+                    q_valid = query_states[:, valid_start:valid_start + valid_length]
+                    q_grp = q_valid.reshape(bsz, valid_length, self.kv_head, self.group_size, self.head_dim)
+                    self.soa_mu_q_tilde[layer_idx][row_start:row_end].copy_(
+                        (q_grp.sum(dim=(1, 3), dtype=torch.float32) / max(valid_length * self.group_size, 1))
+                        .reshape(bsz * self.kv_head, self.head_dim)
+                    )
+                elif self.qcenter != "off" and self.q_mean is not None:
+                    q_valid = query_states[:, valid_start:valid_start + valid_length]
+                    q_sum = q_valid.reshape(bsz, valid_length, self.kv_head, self.group_size, self.head_dim)
+                    self.q_mean[layer_idx][row_start:row_end].copy_(
+                        (q_sum.sum(dim=(1, 3), dtype=torch.float32) / max(valid_length, 1))
+                        .reshape(bsz * self.kv_head, self.head_dim)
+                    )
+                if (layer_idx == self.layer_num - 1) and (end_bdx == self.batch_size):
+                    self._elastic_dense_len = valid_length
+                    self.context += seq_len
+                return key_states[:, valid_start:, :, :], value_states[:, valid_start:, :, :]
+
         key_slice = key_states[:, valid_start:valid_start + valid_length].transpose(1, 2)
         value_slice = value_states[:, valid_start:valid_start + valid_length].transpose(1, 2)
         key_vectors = key_slice.reshape(bsz * self.kv_head, valid_length, self.head_dim).contiguous()
@@ -1496,36 +1921,59 @@ class cometkv_cache(KV_Cache):
                 value_vectors_4d[:, :, prompt_recent_start:valid_length, :]
             )
 
-        # Block-0 statistics come from the prompt minus the sink (never retrieved).
-        stat_span = self._block0_stat_span(valid_length)
-        if self.qcenter != "off":
-            # One q_sum mean per (layer, row) over the same span, frozen for the whole request.
-            stat_count = stat_span[1] - stat_span[0]
-            q_valid = query_states[:, valid_start + stat_span[0]:valid_start + stat_span[1]]
-            q_sum = q_valid.reshape(bsz, stat_count, self.kv_head, self.group_size, self.head_dim)
-            self.q_mean[layer_idx][row_start:row_end].copy_(
-                (q_sum.sum(dim=(1, 3), dtype=torch.float32) / max(stat_count, 1))
-                .reshape(bsz * self.kv_head, self.head_dim))
-        signature_ready_event = torch.cuda.Event()
-        signature_ready_event.record()
-        with torch.cuda.stream(self.sigstream):
-            signature_ready_event.wait()
-            packed_rows = self._build_prefill_signatures(
-                key_vectors,
-                layer_idx,
-                row_start=row_start,
-                freeze_norm_scale=True,
-                stat_span=stat_span,
+        if self.use_soa_128bit_rabitq:
+            # Module A.2: Shared per-KV-head mean query mu_q_tilde = E_{t, g}[q_{t, g}],
+            # making b_i = <mu_q_tilde, k'_i> exact across every head g while occupying 1 byte/KV head.
+            q_valid = query_states[:, valid_start:valid_start + valid_length]
+            q_grp = q_valid.reshape(bsz, valid_length, self.kv_head, self.group_size, self.head_dim)
+            self.soa_mu_q_tilde[layer_idx][row_start:row_end].copy_(
+                (q_grp.sum(dim=(1, 3), dtype=torch.float32) / max(valid_length * self.group_size, 1))
+                .reshape(bsz * self.kv_head, self.head_dim)
             )
-            self.signature_index[layer_idx][start_bdx:end_bdx, :, :valid_length, :].copy_(
-                packed_rows.view(bsz, self.kv_head, valid_length, self.sig_bytes)
-            )
-            if self.q_bias is not None:
-                self.q_bias[layer_idx][row_start:row_end, :valid_length].copy_(self._last_qbias)
-            signature_event = torch.cuda.Event()
-            signature_event.record(self.sigstream)
-            self.prefill_signature_events[layer_idx].append(signature_event)
-            self.prefill_signature_refs[layer_idx].append(key_vectors)
+            signature_ready_event = torch.cuda.Event()
+            signature_ready_event.record()
+            with torch.cuda.stream(self.sigstream):
+                signature_ready_event.wait()
+                sb, mt = self._build_soa_signatures(
+                    key_vectors,
+                    layer_idx,
+                    row_start=row_start,
+                    freeze_mean=True,
+                    block_idx=0,
+                )
+                self.soa_sign_bits[layer_idx][row_start:row_end, :valid_length, :].copy_(sb)
+                self.soa_meta[layer_idx][row_start:row_end, :valid_length, :].copy_(mt)
+                signature_event = torch.cuda.Event()
+                signature_event.record(self.sigstream)
+                self.prefill_signature_events[layer_idx].append(signature_event)
+                self.prefill_signature_refs[layer_idx].append(key_vectors)
+        else:
+            if self.qcenter != "off":
+                # One q_sum mean per (layer, row) over the valid prompt, frozen for the whole request.
+                q_valid = query_states[:, valid_start:valid_start + valid_length]
+                q_sum = q_valid.reshape(bsz, valid_length, self.kv_head, self.group_size, self.head_dim)
+                self.q_mean[layer_idx][row_start:row_end].copy_(
+                    (q_sum.sum(dim=(1, 3), dtype=torch.float32) / max(valid_length, 1))
+                    .reshape(bsz * self.kv_head, self.head_dim))
+            signature_ready_event = torch.cuda.Event()
+            signature_ready_event.record()
+            with torch.cuda.stream(self.sigstream):
+                signature_ready_event.wait()
+                packed_rows = self._build_prefill_signatures(
+                    key_vectors,
+                    layer_idx,
+                    row_start=row_start,
+                    freeze_norm_scale=True,
+                )
+                self.signature_index[layer_idx][start_bdx:end_bdx, :, :valid_length, :].copy_(
+                    packed_rows.view(bsz, self.kv_head, valid_length, self.sig_bytes)
+                )
+                if self.qcenter != "off":
+                    self.q_bias[layer_idx][row_start:row_end, :valid_length].copy_(self._last_qbias)
+                signature_event = torch.cuda.Event()
+                signature_event.record(self.sigstream)
+                self.prefill_signature_events[layer_idx].append(signature_event)
+                self.prefill_signature_refs[layer_idx].append(key_vectors)
 
         if (layer_idx == self.layer_num - 1) and (end_bdx == self.batch_size):
             self.context += seq_len
@@ -1547,6 +1995,9 @@ class cometkv_cache(KV_Cache):
         self._sync_prefill_layer(layer_idx)
 
     def prepare_cache(self):
+        if self._elastic_dense_mode:
+            self.attn_func = self.sparse_attention
+            return
         for events in self.prefill_copy_events.values():
             for event in events:
                 event.synchronize()
@@ -1651,7 +2102,7 @@ class cometkv_cache(KV_Cache):
     def _asym_scores_for(self, layer_idx, device):
         buf = self._asym_scores_buffers.get(str(device))
         if buf is None:
-            tokens = self.signature_index[layer_idx].size(2)
+            tokens = self.rounded_length
             buf = torch.full(
                 (self.batch_groups, tokens), float("-inf"),
                 dtype=torch.float32, device=device,
@@ -1669,21 +2120,37 @@ class cometkv_cache(KV_Cache):
         st = self._sample_state.get(key)
         if st is None or st["m"] != m:
             rows = self.batch_groups
-            tokens = self.signature_index[layer_idx].size(2)
+            tokens = self.rounded_length
             ch = self._sample_chunk
             tokens_pad = (tokens + ch - 1) // ch * ch
+            n_win_total = (self.layer_num + self.sample_stride - 1) // self.sample_stride
             st = {
                 "m": m,
                 "owner": -1,   # first layer on this device claims the per-step draw/corr compute
                 # padded to the sampling chunk; the pad stays -inf forever (exp -> 0 mass)
                 "prop": torch.full((rows, tokens_pad), float("-inf"),
                                    dtype=torch.float32, device=device),
-                "noise": torch.zeros(((self.layer_num + self.sample_stride - 1) // self.sample_stride,
-                                      rows, m), dtype=torch.float32, device=device),
+                "noise": torch.zeros((n_win_total, rows, m), dtype=torch.float32, device=device),
+                "u_rand": torch.zeros((n_win_total, rows), dtype=torch.float32, device=device),
                 "first_layer": min(l for l in range(self.layer_num)
                                    if str(self.layer_mapping[str(l)]) == key),
                 "draws": torch.zeros((rows, m), dtype=torch.int32, device=device),
+                "sample_probs": torch.zeros((rows, m), dtype=torch.float32, device=device),
                 "corr": torch.zeros((rows, m), dtype=torch.float32, device=device),
+                "log_gamma": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "exact_tail_logits": torch.full(
+                    (rows, self.group_size, m), float("-inf"), dtype=torch.float32, device=device
+                ),
+                "m_const": torch.full((rows,), m, dtype=torch.int32, device=device),
+                "tail_pool_buf": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "pps_ws": v2_ops.allocate_pps_workspace(rows, tokens, device, max_group=max(self.group_size, 8))
+                if self.sampler_mode == "systematic_pps" else None,
+                "win_lambda_star": torch.ones((rows,), dtype=torch.float32, device=device),
+                "win_surr_tail": torch.full((rows, m), float("-inf"), dtype=torch.float32, device=device),
+                "win_cov_acc": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "win_var_acc": torch.zeros((rows,), dtype=torch.float32, device=device),
+                "win_cnt_buf": torch.zeros((rows,), dtype=torch.int32, device=device),
+                "tail_mass_buf": torch.zeros((rows, self.group_size), dtype=torch.float32, device=device),
                 "tail_k": torch.zeros((rows, m, self.head_dim), dtype=self.dtype, device=device),
                 "tail_v": torch.zeros((rows, m, self.head_dim), dtype=self.dtype, device=device),
                 "tail_hit": torch.zeros((rows, m), dtype=torch.int32, device=device),
@@ -1731,7 +2198,7 @@ class cometkv_cache(KV_Cache):
         key = (str(device), group)
         state = self._grouped_score_buffers.get(key)
         if state is None:
-            tokens = self.signature_index[0].size(2)
+            tokens = self.rounded_length
             state = {
                 "logits": torch.full((self.batch_groups, group, tokens), float("-inf"),
                                      dtype=torch.float32, device=device),
@@ -1841,7 +2308,482 @@ class cometkv_cache(KV_Cache):
             cache = ids[layer_idx].long()
             acc[5] += (first & (srt.unsqueeze(-1) == cache.unsqueeze(1)).any(-1)).sum()
 
+    def _use_v2_tail_path(self) -> bool:
+        return bool(
+            self.proposal_mode in ("tempered", "fixed_lambda", "ht_ols")
+            or (self.v2_enabled and abs(self.opt_config.fixed_beta - 2.0) > 1e-6)
+            or self.sampler_mode == "systematic_pps"
+            or self.use_ratio_cv
+            or self.adaptive_split
+            or self.cross_head_realloc
+            or (self.v2_enabled and self.nu_estimator == "ht_ema")
+        )
+
+    def _use_v2_score_path(self) -> bool:
+        return bool(
+            self.use_soa_128bit_rabitq
+            or self.use_tc_bf16_scorer
+            or self.adaptive_split
+        )
+
+    def _v2_sampled_tail_attention(self, queries, layer_idx, out_main, lse_main):
+        """Modules C + D + E: Tempered/MIS proposal, Systematic PPS, Ratio CV, and HT-EMA nu^2 update."""
+        m = self.active_sample_len_host
+        kh = self.active_sparse_len_host
+        device = queries.device
+        rows = self.batch_groups
+        start = self.plan_range1_start_host
+        end = self.plan_range1_end_host
+        st = self._sample_state_for(layer_idx, device)
+        split_st = self._split_state_for(device) if self.adaptive_split else None
+        m_per_row = split_st["tail_lens"] if self.adaptive_split else None
+
+        scores = self._asym_scores_for(layer_idx, device)
+        tc_group = 1 if self.gqa_scoring_mode == "group_mean" else self.group_size
+        tc_st = self._tc_state.get((str(device), tc_group)) if self.use_soa_128bit_rabitq else None
+        if tc_st is not None:
+            sigma2 = tc_st["sigma2"]
+            l_max = tc_st["l_max"]
+        else:
+            cand = scores[:, start:end]
+            mean_c = cand.mean(dim=1, keepdim=True)
+            sigma2 = (cand - mean_c).pow(2).mean(dim=1)
+            l_max = cand.amax(dim=1)
+
+        is_resample = (st["owner"] < 0 or layer_idx % self.sample_stride == 0)
+        if is_resample:
+            st["owner"] = layer_idx
+            if not self.use_cuda_graph and layer_idx == st["first_layer"]:
+                st["noise"].uniform_(generator=self._sample_gen[str(device)])
+                st["u_rand"].uniform_(generator=self._sample_gen[str(device)])
+
+            sigma2_eff = sigma2
+            if self.opt_config.sigma2_trim_top_frac != 0.0 and (end - start) > 64:
+                cand_sc = scores[:, start:end]
+                if self.opt_config.sigma2_trim_top_frac < 0.0:
+                    # Exact tail-pool variance excluding top kh Head tokens!
+                    n_trim = max(1, min(int(kh), cand_sc.size(1) - 16))
+                else:
+                    n_trim = max(1, int(cand_sc.size(1) * self.opt_config.sigma2_trim_top_frac))
+                kth = torch.topk(cand_sc, n_trim, dim=1, largest=True, sorted=False).values.amin(dim=1, keepdim=True)
+                bmask = cand_sc < kth
+                bcnt = bmask.sum(dim=1).float().clamp_min(1.0)
+                bmean = (cand_sc * bmask).sum(dim=1) / bcnt
+                sigma2_eff = (((cand_sc - bmean.unsqueeze(1)).pow(2) * bmask).sum(dim=1) / bcnt).clamp_min(1e-6)
+
+            if self.proposal_mode == "ht_ols":
+                if not self.ols_initialized[layer_idx]:
+                    lam_init = v2_ops.compute_tempered_lambda(
+                        sigma2_eff, self.nu2_state[layer_idx], lambda_min=self.opt_config.lambda_min
+                    )
+                    self.ols_lambda_state[layer_idx].copy_(lam_init)
+                    self.ols_initialized[layer_idx] = True
+                lambda_star = self.ols_lambda_state[layer_idx]
+            elif self.proposal_mode == "tempered":
+                lambda_star = v2_ops.compute_tempered_lambda(
+                    sigma2_eff, self.nu2_state[layer_idx], lambda_min=self.opt_config.lambda_min
+                )
+            elif self.proposal_mode == "fixed_lambda":
+                lambda_star = torch.full_like(sigma2_eff, float(self.opt_config.fixed_lambda))
+            else:
+                beta_val = float(self.opt_config.fixed_beta) if self.v2_enabled else (self.sample_sigma / self.sample_tau)
+                lambda_star = (
+                    beta_val
+                    / sigma2_eff.clamp_min(1e-12).sqrt()
+                )
+            if self.use_ratio_cv and self.opt_config.ratio_cv_tempered:
+                st["win_lambda_star"].copy_(lambda_star)
+            self.last_lambda_star[layer_idx] = lambda_star.detach()
+
+            eps = float(self.opt_config.defensive_eps)
+            tokens = scores.size(1)
+            n_cand = max(end - start, 1)
+            use_mis = (
+                self.gqa_scoring_mode != "group_mean"
+                and tc_st is not None
+                and tc_st["head_logits"] is not None
+            )
+
+            widx = layer_idx // self.sample_stride
+            prop = st["prop"]
+            ws = st["pps_ws"]
+            use_fused_pps = (
+                self.sampler_mode == "systematic_pps"
+                and build_tempered_proposal_and_chunks_into is not None
+                and systematic_pps_sample_into is not None
+                and ws is not None
+            )
+            if use_fused_pps:
+                logits_3d = tc_st["head_logits"] if use_mis else scores.unsqueeze(1)
+                eff_g = logits_3d.size(1)
+                build_tempered_proposal_and_chunks_into(
+                    logits_3d,
+                    lambda_star.contiguous(),
+                    self.selected_indices_buffer if (self.sample_exclude_head and kh > 0) else None,
+                    ws["head_flags"] if (self.sample_exclude_head and kh > 0) else None,
+                    prop,
+                    ws["chunk_sums"],
+                    ws["chunk_maxs"],
+                    ws["chunk_nnz"],
+                    ws["prop_blk_max"],
+                    ws["prop_blk_z"],
+                    ws["prop_head_max"],
+                    ws["prop_head_inv_z"],
+                    int(kh),
+                    int(start),
+                    int(end),
+                    eps,
+                    bool(self.sample_exclude_head and kh > 0),
+                )
+                m_arg = m_per_row if m_per_row is not None else st["m_const"]
+                systematic_pps_sample_into(
+                    prop,
+                    m_arg,
+                    st["u_rand"][widx],
+                    st["draws"],
+                    st["sample_probs"],
+                    int(start),
+                    int(end),
+                    ws["chunk_sums"],
+                    ws["chunk_maxs"],
+                    ws["chunk_nnz"],
+                    ws["chunk_cdf"],
+                    ws["state_alpha"],
+                    ws["state_norm"],
+                    ws["state_flags"],
+                    ws["state_prev_capped"],
+                    ws["row_capped_cnt"],
+                    ws["row_uncapped_sum"],
+                    st["corr"],
+                    True,
+                )
+            else:
+                # Fallback PyTorch proposal builder (used for multinomial ablation)
+                prop.zero_()
+                if use_mis:
+                    hl = tc_st["head_logits"][:, :, start:end]
+                    scaled = hl * lambda_star.view(rows, 1, 1)
+                    if self.sample_exclude_head and kh > 0:
+                        sel = self.selected_indices_buffer[:, :kh].long()
+                        valid_h = (sel >= start) & (sel < end)
+                        rel_h = (sel - start).clamp(0, n_cand - 1)
+                        rel_exp = rel_h.unsqueeze(1).expand(rows, self.group_size, kh)
+                        cur_vals = torch.gather(scaled, 2, rel_exp)
+                        scaled.scatter_(
+                            2,
+                            rel_exp,
+                            torch.where(valid_h.unsqueeze(1), torch.full_like(cur_vals, float("-inf")), cur_vals),
+                        )
+                    mx_g = scaled.amax(dim=2, keepdim=True)
+                    ex_g = torch.exp((scaled - mx_g).clamp(min=-80.0, max=0.0))
+                    ex_g = torch.where(torch.isfinite(scaled), ex_g, torch.zeros_like(ex_g))
+                    p_g = ex_g / ex_g.sum(dim=2, keepdim=True).clamp_min(1e-30)
+                    p_mix = p_g.mean(dim=1)
+                    prop[:, start:end].copy_(p_mix * (1.0 - eps) + (eps / float(n_cand)))
+                else:
+                    cand_sc = scores[:, start:end] * lambda_star.unsqueeze(1)
+                    if self.sample_exclude_head and kh > 0:
+                        sel = self.selected_indices_buffer[:, :kh].long()
+                        valid_h = (sel >= start) & (sel < end)
+                        rel_h = (sel - start).clamp(0, n_cand - 1)
+                        cur_vals = torch.gather(cand_sc, 1, rel_h)
+                        cand_sc = cand_sc.clone()
+                        cand_sc.scatter_(
+                            1,
+                            rel_h,
+                            torch.where(valid_h, torch.full_like(cur_vals, float("-inf")), cur_vals),
+                        )
+                    mx_c = cand_sc.amax(dim=1, keepdim=True)
+                    ex_c = torch.exp((cand_sc - mx_c).clamp(min=-80.0, max=0.0))
+                    ex_c = torch.where(torch.isfinite(cand_sc), ex_c, torch.zeros_like(ex_c))
+                    p_sm = ex_c / ex_c.sum(dim=1, keepdim=True).clamp_min(1e-30)
+                    prop[:, start:end].copy_(p_sm * (1.0 - eps) + (eps / float(n_cand)))
+
+                if self.sampler_mode == "systematic_pps":
+                    m_arg = m_per_row if m_per_row is not None else st["m_const"]
+                    v2_ops.systematic_pps_sample(
+                        weights=prop,
+                        m_per_row=m_arg,
+                        u_rand=st["u_rand"][widx],
+                        start=start,
+                        end=end,
+                        m_max=m,
+                        out_indices=st["draws"],
+                        out_probs=st["sample_probs"],
+                        workspace=ws,
+                        out_corr=st["corr"],
+                    )
+                else:
+                    # Multinomial (v1 two-level chunked inverse-CDF)
+                    ch = self._sample_chunk
+                    wc = prop.view(rows, -1, ch)
+                    chunk_sums = wc.sum(dim=2)
+                    cdf_c = torch.cumsum(chunk_sums, dim=1)
+                    z = cdf_c[:, -1:].clamp_min(1e-30)
+                    vals = st["noise"][widx] * z
+                    cidx = torch.searchsorted(cdf_c, vals, right=True).clamp_(max=cdf_c.size(1) - 1)
+                    prev = torch.gather(torch.nn.functional.pad(cdf_c, (1, 0)), 1, cidx)
+                    local = torch.gather(wc, 1, cidx.unsqueeze(-1).expand(rows, m, ch))
+                    local_cdf = torch.cumsum(local, dim=2)
+                    off = torch.searchsorted(
+                        local_cdf, (vals - prev).unsqueeze(-1), right=True
+                    ).squeeze(-1).clamp_(max=ch - 1)
+                    draws = (cidx * ch + off).clamp_(min=start, max=max(start, end - 1))
+                    q_sel = (torch.gather(prop, 1, draws) / z).clamp_min(1e-30)
+                    if m_per_row is not None:
+                        pos_m = torch.arange(m, device=device, dtype=torch.int32).unsqueeze(0)
+                        active_m = pos_m < m_per_row.unsqueeze(1)
+                        st["draws"].copy_(torch.where(active_m, draws.to(torch.int32), torch.full_like(st["draws"], -1)))
+                        st["sample_probs"].copy_(torch.where(active_m, q_sel, torch.zeros_like(q_sel)))
+                        m_col = m_per_row.float().clamp_min(1.0).unsqueeze(1)
+                        st["corr"].copy_(torch.where(
+                            active_m, -(torch.log((m_col * q_sel).clamp_min(1e-30))),
+                            torch.full_like(st["corr"], float("-inf"))
+                        ))
+                    else:
+                        st["draws"].copy_(draws.to(torch.int32))
+                        st["sample_probs"].copy_(q_sel)
+                        st["corr"].copy_(-(math.log(max(m, 1)) + torch.log(q_sel)))
+
+            # Systematic PPS is strictly without replacement (0 duplicates), so skip dedup sort/pass-1!
+            src_slot = (
+                self._duplicate_leader_slots(st["draws"])
+                if (self.tail_dedup and self.sampler_mode != "systematic_pps")
+                else None
+            )
+            n_win = min(self.sample_stride, self.layer_num - layer_idx)
+            if st["win_ok"][layer_idx] and not self._tail_index_update_step:
+                ev_start, ev_done = st["ev_start"][widx], st["ev_done"][widx]
+                st["win_base"] = layer_idx
+                st["win_n"] = n_win
+                ev_start.record()
+                st["stream"].wait_event(ev_start)
+                if self.tail_pipeline:
+                    with torch.cuda.stream(st["stream"]):
+                        for i in range(n_win):
+                            self._tail_window_gather(
+                                st["draws"], st["kv_ptrs"][layer_idx + i:layer_idx + i + 1],
+                                st["wk"][i:i + 1], st["wv"][i:i + 1],
+                                m, self.cpu_kv_cache[layer_idx + i].size(1), src_slot,
+                            )
+                            st["ev_layer"][layer_idx + i].record(st["stream"])
+                    st["pending_ev"] = "per_layer"
+                else:
+                    with torch.cuda.stream(st["stream"]):
+                        self._tail_window_gather(
+                            st["draws"], st["kv_ptrs"][layer_idx:layer_idx + n_win],
+                            st["wk"][:n_win], st["wv"][:n_win],
+                            m, self.cpu_kv_cache[layer_idx].size(1), src_slot,
+                        )
+                    ev_done.record(st["stream"])
+                    st["pending_ev"] = ev_done
+            else:
+                st["win_base"] = -1
+
+        if st["win_base"] >= 0 and st["win_base"] <= layer_idx < st["win_base"] + st["win_n"]:
+            if st["pending_ev"] == "per_layer":
+                torch.cuda.current_stream().wait_event(st["ev_layer"][layer_idx])
+            elif st["pending_ev"] is not None:
+                torch.cuda.current_stream().wait_event(st["pending_ev"])
+                st["pending_ev"] = None
+            slot = layer_idx - st["win_base"]
+            tail_k, tail_v = st["wk"][slot], st["wv"][slot]
+        else:
+            self._gather_sample_tail(layer_idx, st)
+            tail_k, tail_v = st["tail_k"], st["tail_v"]
+
+        # Module D.2: Synchronous-scaling Ratio Control Variate (uses current layer's surrogate scores)
+        log_gamma = None
+        if self.use_ratio_cv:
+            if fused_ratio_cv_log_gamma_into is not None and tc_st is not None:
+                lo, hi = float(self.opt_config.cv_gamma_clip[0]), float(self.opt_config.cv_gamma_clip[1])
+                if self.opt_config.ratio_cv_tempered:
+                    z_buf = tc_st["z_all_temp"]
+                    fused_ratio_cv_log_gamma_into(
+                        scores,
+                        l_max,
+                        z_buf,
+                        st["draws"],
+                        st["sample_probs"],
+                        m_per_row,
+                        self.selected_indices_buffer,
+                        st["log_gamma"],
+                        int(kh),
+                        int(start),
+                        int(end),
+                        lo,
+                        hi,
+                        True,
+                        st["win_lambda_star"],
+                    )
+                else:
+                    z_buf = tc_st["z_all"]
+                    recompute_z = (tc_st.get("z_all_valid_layer", -1) != layer_idx)
+                    fused_ratio_cv_log_gamma_into(
+                        scores,
+                        l_max,
+                        z_buf,
+                        st["draws"],
+                        st["sample_probs"],
+                        m_per_row,
+                        self.selected_indices_buffer,
+                        st["log_gamma"],
+                        int(kh),
+                        int(start),
+                        int(end),
+                        lo,
+                        hi,
+                        recompute_z,
+                        None,
+                    )
+                log_gamma = st["log_gamma"]
+            else:
+                log_gamma = v2_ops.compute_ratio_cv_log_gamma(
+                    scores=scores,
+                    sample_indices=st["draws"],
+                    sample_probs=st["sample_probs"],
+                    m_per_row=m_per_row if m_per_row is not None else m,
+                    head_indices=self.selected_indices_buffer,
+                    head_len=kh,
+                    start=start,
+                    end=end,
+                    gamma_clip=self.opt_config.cv_gamma_clip,
+                    l_max=l_max,
+                    out_log_gamma=st["log_gamma"],
+                )
+
+        # Emit exact tail logits on resample layers (for HT-EMA) or all window layers (for HT-OLS window agg)
+        run_ht_ema = (self.proposal_mode == "tempered" and self.nu_estimator == "ht_ema" and is_resample)
+        run_ht_ols = (
+            self.proposal_mode == "ht_ols"
+            and (self.opt_config.ols_window_agg or is_resample)
+        )
+        track_true_mt = (
+            ((self.adaptive_split and self.opt_config.split_use_true_mt) or self.cross_head_realloc)
+            and is_resample
+        )
+        out_exact = st["exact_tail_logits"] if (run_ht_ema or run_ht_ols) else None
+        out_tm = st["tail_mass_buf"] if track_true_mt else None
+        qg = queries.reshape(rows, self.group_size, self.head_dim)
+        sampled_tail_attention_merge(
+            qg, tail_k, tail_v, st["corr"],
+            out_main.reshape(rows, self.group_size, self.head_dim),
+            lse_main.reshape(rows, self.group_size),
+            1.0 / math.sqrt(self.head_dim),
+            self.sample_clip,
+            st["draws"], self.selected_indices_buffer, kh,
+            log_gamma, out_exact, out_tm,
+        )
+        if track_true_mt and out_tm is not None:
+            tm_row = out_tm.mean(dim=1)
+            valid_tm = (out_tm[:, 0] >= 0.0) & torch.isfinite(tm_row)
+            prev_mt = self.mt_true_ema[layer_idx]
+            alpha_mt = float(self.opt_config.split_true_mt_alpha)
+            new_mt = torch.where(prev_mt < 0.0, tm_row, (1.0 - alpha_mt) * prev_mt + alpha_mt * tm_row)
+            self.mt_true_ema[layer_idx].copy_(torch.where(valid_tm, new_mt, prev_mt))
+
+        # Module C.3: Unbiased tail window HT-OLS regression slope lambda_OLS*
+        if run_ht_ols and out_exact is not None and ht_ols_accumulate_into is not None:
+            win_owner = (layer_idx // self.sample_stride) * self.sample_stride
+            win_end = min(win_owner + self.sample_stride - 1, self.layer_num - 1)
+            is_first_ols = (layer_idx == win_owner)
+            is_last_ols = (layer_idx == win_end) if self.opt_config.ols_window_agg else is_first_ols
+            use_exact_denom = bool(self.opt_config.ols_exact_denom and tc_st is not None)
+            ht_ols_accumulate_into(
+                scores if is_first_ols else None,
+                st["win_surr_tail"],
+                out_exact,
+                st["draws"],
+                st["sample_probs"],
+                m_per_row,
+                st["win_cov_acc"],
+                st["win_var_acc"],
+                st["win_cnt_buf"],
+                self.ols_cov_ema[win_owner],
+                self.ols_var_ema[win_owner],
+                self.ols_lambda_state[win_owner],
+                int(start),
+                int(end),
+                bool(is_first_ols),
+                bool(is_last_ols),
+                float(self.opt_config.ols_ema_alpha),
+                float(self.opt_config.lambda_min),
+                tc_st["pool_stats"] if (is_first_ols and use_exact_denom) else None,
+                self.selected_indices_buffer if (is_first_ols and use_exact_denom and kh > 0) else None,
+                int(kh) if (is_first_ols and use_exact_denom) else 0,
+                bool(use_exact_denom),
+            )
+
+        # Module C.1: Fused Unbiased HT-EMA online noise variance update using ONLY tail exact BF16 logits
+        # with exact key-mean shift compensation q_mu0 = <q_g, mu_0> / sqrt(d_h)!
+        if run_ht_ema and out_exact is not None:
+            if ht_ema_nu2_update_into is not None:
+                surr_3d = (
+                    tc_st["head_logits"]
+                    if (tc_st is not None and tc_st["head_logits"] is not None)
+                    else scores.unsqueeze(1)
+                )
+                if tc_st is not None:
+                    q_mu0 = tc_st["q_mu0_all"] if self.opt_config.nu_per_head_exact else tc_st["q_mu0"]
+                else:
+                    q_mu0 = None
+                if m_per_row is not None:
+                    st["tail_pool_buf"].copy_(
+                        (float(max(end - start, 1)) - split_st["head_lens"].float()).clamp_min(1.0)
+                    )
+                    t_pool_tensor = st["tail_pool_buf"]
+                    t_pool_scalar = 1.0
+                else:
+                    t_pool_tensor = None
+                    t_pool_scalar = float(max(end - start - kh, 1))
+                ht_ema_nu2_update_into(
+                    self.nu2_state[layer_idx],
+                    surr_3d,
+                    out_exact,
+                    q_mu0,
+                    st["draws"],
+                    st["sample_probs"],
+                    m_per_row,
+                    t_pool_tensor,
+                    sigma2,
+                    int(start),
+                    int(end),
+                    t_pool_scalar,
+                    float(self.opt_config.nu_ema_alpha),
+                )
+            else:
+                safe_draws = st["draws"].long().clamp(min=start, max=max(start, end - 1))
+                if tc_st is not None and tc_st["head_logits"] is not None:
+                    surr_tail = torch.gather(
+                        tc_st["head_logits"], 2, safe_draws.unsqueeze(1).expand(rows, self.group_size, m)
+                    )
+                    exact_adj = out_exact - tc_st["q_mu0"].unsqueeze(2)
+                else:
+                    surr_tail = torch.gather(scores, 1, safe_draws)
+                    exact_adj = out_exact.mean(dim=1) - (tc_st["q_mu0"][:, 0:1] if tc_st is not None else 0.0)
+                valid_tail = torch.isfinite(out_exact[:, 0, :]) & (st["draws"] >= 0) & (st["sample_probs"] > 0.0)
+                if m_per_row is not None:
+                    t_pool = (float(max(end - start, 1)) - split_st["head_lens"].float()).clamp_min(1.0)
+                    m_arg = m_per_row
+                else:
+                    t_pool = max(end - start - kh, 1)
+                    m_arg = m
+                updated_nu2 = v2_ops.ht_ema_nu2_update(
+                    prev_nu2=self.nu2_state[layer_idx],
+                    surr_tail_logits=surr_tail,
+                    exact_tail_logits=exact_adj,
+                    tail_probs=st["sample_probs"],
+                    m_per_row=m_arg,
+                    tail_pool_size=t_pool,
+                    sigma2=sigma2,
+                    alpha=self.opt_config.nu_ema_alpha,
+                    valid_mask=valid_tail,
+                )
+                self.nu2_state[layer_idx].copy_(updated_nu2)
+
     def _sampled_tail_attention(self, queries, layer_idx, out_main, lse_main):
+        if self._use_v2_tail_path():
+            return self._v2_sampled_tail_attention(queries, layer_idx, out_main, lse_main)
         """Importance-corrected micro-attention over m sampled tail tokens, merged IN PLACE.
 
         Samples m tokens (with replacement) from a full-support candidate proposal
@@ -1993,7 +2935,359 @@ class cometkv_cache(KV_Cache):
             st["draws"], self.selected_indices_buffer, kh,
         )
 
+    def _v2_score_and_select(self, queries, layer_idx):
+        """Modules A + B + E: 128-bit SoA RaBitQ scoring via BF16 Tensor Core, prefilter Top-K,
+        and fixed-budget (H_h* + m_h* == K_t) adaptive split."""
+        device = queries.device
+        bsz, _, n_heads, dim = queries.shape
+        group = n_heads // self.kv_head
+        rows = self.batch_groups
+        start = self.plan_range1_start_host
+        end = self.plan_range1_end_host
+        max_topk = self.selected_indices_buffer.size(1)
+        k = max(0, min(int(self.active_sparse_len_host or 0), max_topk, end - start))
+        if self._asym_plan_dirty:
+            self.selected_indices_buffer.fill_(-1)
+            self.sparse_lengths_buffer.fill_(k)
+            if self._prefilter_thresh is not None:
+                for thr in self._prefilter_thresh:
+                    thr.fill_(float("-inf"))
+            self._asym_plan_dirty = False
+
+        if k > 0 or self.active_sample_len_host > 0:
+            scores = self._asym_scores_for(layer_idx, device)
+            agg_mode_str = self.gqa_scoring_mode
+            agg_mode = {"group_mean": 0, "per_head_max": 1, "per_head_lse": 2}[agg_mode_str]
+            q_grp = queries.reshape(rows, group, dim).float()
+            qg = q_grp.mean(dim=1, keepdim=True) if agg_mode == 0 else q_grp
+            eff_g = qg.size(1)
+            delta_q = qg - self.soa_mu_q_tilde[layer_idx].unsqueeze(1) if self.center_keys else qg
+
+            is_resample_layer = (layer_idx % self.sample_stride == 0)
+            # Analytical nu_0^2 init on step 0 (only needed for tempered / ht_ols cold start, or adaptive_split)
+            need_nu2_init = (
+                (self.proposal_mode in ("tempered", "ht_ols") and is_resample_layer)
+                or self.adaptive_split
+            )
+            if need_nu2_init and (
+                (not self.nu2_initialized[layer_idx])
+                or (self.proposal_mode == "tempered" and self.nu_estimator == "analytical")
+            ):
+                dq_norm_sq = delta_q.pow(2).sum(dim=-1).mean(dim=1)
+                mean_k_sq = self._global_mean_res_norm_sq(layer_idx)
+                nu2_init = v2_ops.analytical_nu2_init(dq_norm_sq, mean_k_sq, self.head_dim)
+                if agg_mode == 0 and self.opt_config.nu_per_head_exact and group > 1:
+                    # Include analytical within-group GQA disagreement variance:
+                    # E[1/G sum_g (<q_g - q_bar, k'>/sqrt(d))^2] = (1/d^2) * mean_g||q_g - q_bar||^2 * mean||k'||^2
+                    gqa_q_var = (q_grp - qg).pow(2).sum(dim=-1).mean(dim=1)
+                    nu2_init = nu2_init + (gqa_q_var * mean_k_sq) / float(self.head_dim * self.head_dim)
+                self.nu2_state[layer_idx].copy_(nu2_init)
+                self.nu2_initialized[layer_idx] = True
+
+            # Optional RoPE-equivariant metric warping D^{-1} on query side (#9)
+            dq_in = (
+                delta_q * self.metric_inv_diag[layer_idx].unsqueeze(1)
+                if (self.use_metric_warping and self.metric_inv_diag is not None)
+                else delta_q
+            )
+            P = self._full_proj_for(device)  # [dim, dim]
+            q_proj = torch.matmul(dq_in, P.t())  # [rows, eff_g, dim] fp32
+            block_offset = torch.bmm(
+                qg, self.sig_block_centers[layer_idx].transpose(1, 2)
+            ).contiguous()  # [rows, eff_g, blocks]
+
+            tc_st = self._tc_state_for(device, eff_g)
+            tc_st["z_all_valid_layer"] = -1
+            if is_resample_layer and self.proposal_mode == "tempered" and self.nu_estimator == "ht_ema":
+                if self.center_keys and self.sig_key_mean is not None:
+                    tc_st["q_mu0"].copy_(
+                        (qg * self.sig_key_mean[layer_idx].unsqueeze(1)).sum(dim=-1) * self.RSQRT_DIM
+                    )
+                    tc_st["q_mu0_all"].copy_(
+                        (q_grp * self.sig_key_mean[layer_idx].unsqueeze(1)).sum(dim=-1) * self.RSQRT_DIM
+                    )
+                else:
+                    tc_st["q_mu0"].zero_()
+                    tc_st["q_mu0_all"].zero_()
+            write_hl = (
+                is_resample_layer
+                and eff_g > 1
+                and self.active_sample_len_host > 0
+                and (self.proposal_mode == "tempered" or self.nu_estimator == "ht_ema")
+            )
+            use_pf = bool(
+                self.use_epilogue_prefilter
+                and k > 0
+                and k <= 10240
+                and exact_topk_prefilter_into is not None
+            )
+
+            if self.use_tc_bf16_scorer and tc_bf16_signature_score_into is not None and dim in (128, 256):
+                q_bf16 = q_proj.to(torch.bfloat16).contiguous()
+                tc_bf16_signature_score_into(
+                    q_bf16,
+                    self.soa_sign_bits[layer_idx],
+                    self.soa_meta[layer_idx],
+                    self.soa_block_r_lo[layer_idx],
+                    self.soa_block_r_step[layer_idx],
+                    self.soa_block_b_lo[layer_idx],
+                    self.soa_block_b_step[layer_idx],
+                    block_offset,
+                    scores,
+                    tc_st["head_logits"] if write_hl else None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    tc_st["pool_stats"],
+                    self._prefilter_thresh[layer_idx] if use_pf else None,
+                    tc_st["prefilter_ids"] if use_pf else None,
+                    tc_st["prefilter_count"] if use_pf else None,
+                    int(start),
+                    int(end),
+                    int(self.lockstep_prompt_length_host) if self.block_stats else self.rounded_length,
+                    int(self._fixed_prompt_local_slide_stride()),
+                    int(self._fixed_prompt_local_recent_overlap()),
+                    float(self.RSQRT_DIM),
+                    int(agg_mode),
+                    tc_st["block_stats"],
+                    tc_st["z_all"],
+                    tc_st["sigma2"],
+                    tc_st["l_max"],
+                )
+                tc_st["z_all_valid_layer"] = layer_idx
+            else:
+                # Reference PyTorch FP32 SoA scoring fallback (allows testing Module A without Module B)
+                signs = v2_ops.unpack_sign_bits_u32_to_float(self.soa_sign_bits[layer_idx][:, start:end, :])
+                dots = torch.einsum("rgd,rtd->rgt", q_proj, signs)
+                tok_ids = torch.arange(start, end, device=device, dtype=torch.int64)
+                pl = int(self.lockstep_prompt_length_host) if self.block_stats else self.rounded_length
+                bs_s = int(self._fixed_prompt_local_slide_stride())
+                ov_s = int(self._fixed_prompt_local_recent_overlap())
+                ep = torch.where(tok_ids < pl, torch.zeros_like(tok_ids), 1 + (tok_ids - pl + ov_s) // bs_s)
+                ep = ep.clamp(0, self.sig_block_capacity - 1)
+                meta_sl = self.soa_meta[layer_idx][:, start:end, :]
+                r_code = meta_sl[..., 0].float()
+                b_code = meta_sl[..., 1].float()
+                r_val = torch.exp(self.soa_block_r_lo[layer_idx][:, ep] + r_code * self.soa_block_r_step[layer_idx][:, ep])
+                b_val = self.soa_block_b_lo[layer_idx][:, ep] + b_code * self.soa_block_b_step[layer_idx][:, ep]
+                boff = block_offset[:, :, ep]
+                l_hat = (dots * r_val.unsqueeze(1) + b_val.unsqueeze(1) + boff) * self.RSQRT_DIM
+                if write_hl and tc_st["head_logits"] is not None:
+                    tc_st["head_logits"][:, :, start:end].copy_(l_hat)
+                if agg_mode == 0:
+                    agg = l_hat[:, 0, :]
+                elif agg_mode == 1:
+                    agg = l_hat.amax(dim=1)
+                else:
+                    agg = torch.logsumexp(l_hat, dim=1) - math.log(eff_g)
+                scores[:, start:end].copy_(agg)
+                mean_a = agg.mean(dim=1)
+                var_a = (agg - mean_a.unsqueeze(1)).pow(2).mean(dim=1)
+                max_a = agg.amax(dim=1)
+                tc_st["pool_stats"][:, 0].copy_(mean_a)
+                tc_st["pool_stats"][:, 1].copy_(var_a)
+                tc_st["pool_stats"][:, 2].copy_(max_a)
+                tc_st["pool_stats"][:, 3].fill_(float(end - start))
+                tc_st["sigma2"].copy_(var_a)
+                tc_st["l_max"].copy_(max_a)
+                use_pf = False
+
+            # Exact Top-K selection over K_t (with Epilogue coarse prefilter acceleration when enabled).
+            # Under Module E on non-resampling layers, pass k_per_row = head_lens directly to avoid
+            # selecting K_t and trimming back to H_h* (zero extra sort on 28/32 layers!).
+            if k > 0:
+                split_st = self._split_state_for(device) if self.adaptive_split else None
+                need_split_search = bool(
+                    self.adaptive_split
+                    and (layer_idx % self.sample_stride == 0 or split_st["total_k"] != k)
+                )
+                direct_per_row_topk = bool(
+                    self.adaptive_split
+                    and not need_split_search
+                    and use_pf
+                    and scores.device == self.selected_indices_buffer.device
+                    and (end - start >= 2048)
+                )
+                if use_pf and scores.device == self.selected_indices_buffer.device and (end - start >= 2048):
+                    key = str(device)
+                    workspace = self._exact_topk_workspace.get(key)
+                    if workspace is None or workspace[1].shape != scores.shape:
+                        workspace = (
+                            torch.empty((rows, (scores.size(1) + 1023) // 1024, 288),
+                                        dtype=torch.int32, device=device),
+                            torch.empty_like(scores, dtype=torch.int32),
+                            torch.empty((rows, 7), dtype=torch.int32, device=device),
+                        )
+                        self._exact_topk_workspace[key] = workspace
+                    exact_topk_prefilter_into(
+                        scores,
+                        self.selected_indices_buffer,
+                        *workspace,
+                        tc_st["prefilter_ids"],
+                        tc_st["prefilter_count"],
+                        tc_st["pool_stats"],
+                        self._prefilter_thresh[layer_idx],
+                        k,
+                        start,
+                        end,
+                        0.5,
+                        split_st["head_lens"] if direct_per_row_topk else None,
+                    )
+                else:
+                    use_radix = (
+                        self.exact_topk_impl != "torch"
+                        and k <= 10240
+                        and scores.device == self.selected_indices_buffer.device
+                        and (self.exact_topk_impl == "radix" or (end - start >= 4096 and 4 * k <= end - start))
+                    )
+                    if use_radix:
+                        key = str(device)
+                        workspace = self._exact_topk_workspace.get(key)
+                        if workspace is None or workspace[1].shape != scores.shape:
+                            workspace = (
+                                torch.empty((rows, (scores.size(1) + 1023) // 1024, 288),
+                                            dtype=torch.int32, device=device),
+                                torch.empty_like(scores, dtype=torch.int32),
+                                torch.empty((rows, 7), dtype=torch.int32, device=device),
+                            )
+                            self._exact_topk_workspace[key] = workspace
+                        exact_topk_indices_into(scores, self.selected_indices_buffer, *workspace, k, start, end)
+                    else:
+                        sel = torch.topk(scores, k, dim=1, sorted=False).indices
+                        self.selected_indices_buffer[:, :k].copy_(sel.to(torch.int32))
+
+                # Module E (#4): Fixed total budget H_h* + m_h* == K_t (either same-mean cross-head realloc or 1D split)
+                if self.adaptive_split:
+                    widx = layer_idx // self.sample_stride
+                    if need_split_search:
+                        if self.cross_head_realloc:
+                            m_bar = min(256, k // 4)
+                            m_cap_k = min(
+                                self.active_sample_len_host,
+                                int(round(m_bar * self.opt_config.cross_head_realloc_max_mult)),
+                                k // 2,
+                            )
+                            h_lens, m_lens = v2_ops.compute_cross_head_realloc_split(
+                                mt_true_ema=self.mt_true_ema[layer_idx],
+                                batch_size=self.batch_size,
+                                kv_head=self.kv_head,
+                                total_budget_k=k,
+                                m_bar=m_bar,
+                                m_cap=m_cap_k,
+                                gamma=self.opt_config.cross_head_realloc_gamma,
+                            )
+                            split_st["head_lens"].copy_(h_lens)
+                            split_st["tail_lens"].copy_(m_lens)
+                            if trim_head_by_split_into is not None and k <= 10240:
+                                trim_head_by_split_into(scores, self.selected_indices_buffer, split_st["head_lens"], int(k))
+                            else:
+                                sel_k = self.selected_indices_buffer[:, :k]
+                                sel_sc = torch.gather(scores, 1, sel_k.long())
+                                order = sel_sc.argsort(dim=1, descending=True)
+                                sorted_sel = torch.gather(sel_k, 1, order)
+                                pos = torch.arange(k, device=device, dtype=torch.int32).unsqueeze(0)
+                                sel_k.copy_(torch.where(
+                                    pos < split_st["head_lens"].unsqueeze(1),
+                                    sorted_sel,
+                                    torch.full_like(sorted_sel, -1),
+                                ))
+                        else:
+                            sigma2 = tc_st["sigma2"]
+                            l_max = tc_st["l_max"]
+                            lam = v2_ops.compute_tempered_lambda(
+                                sigma2, self.nu2_state[layer_idx], lambda_min=self.opt_config.lambda_min
+                            ).contiguous()
+                            if compute_z_all_into is not None:
+                                compute_z_all_into(
+                                    scores, l_max, tc_st["z_all_temp"], int(start), int(end), lam
+                                )
+                                z_all_t = tc_st["z_all_temp"]
+                            else:
+                                z_all_t = torch.exp(
+                                    ((scores[:, start:end] - l_max.unsqueeze(1)) * lam.unsqueeze(1)).clamp(min=-80.0, max=0.0)
+                                ).sum(dim=1)
+                            m_cap_k = min(
+                                max(self.opt_config.split_candidates),
+                                int(k * self.opt_config.split_m_cap_frac),
+                            )
+                            if choose_adaptive_split_and_trim_into is not None and k <= 10240:
+                                choose_adaptive_split_and_trim_into(
+                                    scores,
+                                    self.selected_indices_buffer,
+                                    z_all_t,
+                                    l_max,
+                                    lam,
+                                    self.nu2_state[layer_idx],
+                                    split_st["cands"],
+                                    split_st["head_lens"],
+                                    split_st["tail_lens"],
+                                    int(k),
+                                    float(self.opt_config.split_val_kappa),
+                                    float(self.opt_config.split_sharp_tau),
+                                    float(self.opt_config.split_risk_tol),
+                                    int(m_cap_k),
+                                    self.mt_true_ema[layer_idx] if self.opt_config.split_use_true_mt else None,
+                                    split_st["win_tail_lens"][widx] if self.opt_config.split_use_true_mt else None,
+                                )
+                            else:
+                                sel_k = self.selected_indices_buffer[:, :k]
+                                sel_sc = torch.gather(scores, 1, sel_k.long())
+                                top_sc_desc, order = sel_sc.sort(dim=1, descending=True)
+                                h_lens, m_lens = v2_ops.choose_adaptive_split(
+                                    top_scores_desc=top_sc_desc,
+                                    z_all=z_all_t,
+                                    l_max=l_max,
+                                    lambda_star=lam,
+                                    nu2=self.nu2_state[layer_idx],
+                                    total_budget_k=k,
+                                    split_candidates=self.opt_config.split_candidates,
+                                    kappa=self.opt_config.split_val_kappa,
+                                    sharp_tau=self.opt_config.split_sharp_tau,
+                                    risk_tol=self.opt_config.split_risk_tol,
+                                    tempered_mass=True,
+                                )
+                                split_st["head_lens"].copy_(h_lens)
+                                split_st["tail_lens"].copy_(m_lens)
+                                sorted_sel = torch.gather(sel_k, 1, order)
+                                pos = torch.arange(k, device=device, dtype=torch.int32).unsqueeze(0)
+                                sel_k.copy_(torch.where(
+                                    pos < split_st["head_lens"].unsqueeze(1),
+                                    sorted_sel,
+                                    torch.full_like(sorted_sel, -1),
+                                ))
+                        split_st["total_k"] = k
+                        split_st["win_head_lens"][widx].copy_(split_st["head_lens"])
+                        split_st["win_tail_lens"][widx].copy_(split_st["tail_lens"])
+                    elif not direct_per_row_topk:
+                        # Non-resampling fallback when prefilter Top-K was not active
+                        if trim_head_by_split_into is not None and k <= 10240:
+                            trim_head_by_split_into(scores, self.selected_indices_buffer, split_st["head_lens"], int(k))
+                        else:
+                            sel_k = self.selected_indices_buffer[:, :k]
+                            sel_sc = torch.gather(scores, 1, sel_k.long())
+                            order = sel_sc.argsort(dim=1, descending=True)
+                            sorted_sel = torch.gather(sel_k, 1, order)
+                            pos = torch.arange(k, device=device, dtype=torch.int32).unsqueeze(0)
+                            sel_k.copy_(torch.where(
+                                pos < split_st["head_lens"].unsqueeze(1),
+                                sorted_sel,
+                                torch.full_like(sorted_sel, -1),
+                            ))
+
+                    # Point layer's diagnostics to the per-window snapshot (0 extra copies on 28/32 layers!)
+                    self.last_split_head_lens[layer_idx] = split_st["win_head_lens"][widx]
+                    self.last_split_tail_lens[layer_idx] = split_st["win_tail_lens"][widx]
+                    self.last_split_total_k[layer_idx] = k
+
+        if layer_idx in self.recall_snapshots:
+            query_snapshot, selected_snapshot = self.recall_snapshots[layer_idx]
+            query_snapshot.copy_(queries)
+            selected_snapshot.copy_(self.selected_indices_buffer)
+
     def _grouped_query_asym_topk(self, queries, layer_idx):
+        if self._use_v2_score_path() and self.use_soa_128bit_rabitq:
+            return self._v2_score_and_select(queries, layer_idx)
         # Continuous asymmetric scores over the packed 16B/token signature index (float query
         # projection x sign-bit keys, norm-weighted), then exact top-k over the active range.
         # No host syncs, fixed shapes -> CUDA-graph capturable (range/k are host plan constants).
@@ -2057,13 +3351,10 @@ class cometkv_cache(KV_Cache):
                     int(self.lockstep_prompt_length_host) if self.block_stats else keys.size(1),
                     end, self._fixed_prompt_local_slide_stride(), self._fixed_prompt_local_recent_overlap(),
                     residual_scale, bias_scale, normalize_heads, use_lookup,
-                    *((self.sig_block_qbias_lo[layer_idx], self.sig_block_qbias_step[layer_idx],
-                       self.asym_sig_bits // 8) if self.qbias_in_signature else ()),
                 )
-            if self.q_bias is not None:
-                # fp32-buffer path (fp mode / frozen statistics): scores are on the
-                # signature_score_scale * (q . k) scale; add the exact mu_q . r term. Non-candidate
-                # slots stay -inf; candidate slots were rewritten by the kernel above.
+            if self.qcenter != "off":
+                # Scores are on the signature_score_scale * (q . k) scale; add the exact mu_q . r term.
+                # Non-candidate slots stay -inf; candidate slots were rewritten by the kernel above.
                 scores.add_(self.q_bias[layer_idx], alpha=self.signature_score_scale)
             # The torch fallback uses sorted=False: indices are consumed as a set.
             # sorted=True would trip torch's k>4096 sort_outf fallback
@@ -2093,22 +3384,6 @@ class cometkv_cache(KV_Cache):
             query_snapshot, selected_snapshot = self.recall_snapshots[layer_idx]
             query_snapshot.copy_(queries)
             selected_snapshot.copy_(self.selected_indices_buffer)
-
-    def _plan_tail_size(self, budget_min: int, budget_max: int, visible_length: int) -> int:
-        """Tail draws m for a plan whose length-based budgets K_t span [budget_min, budget_max]."""
-        if (self.sample_mode == "off" or visible_length < self.sample_min_context
-                or self.active_candidates_host <= budget_max):
-            return 0  # no tail requested, context below threshold, or budget covers every candidate
-        if self.sample_mode == "size":
-            m = min(self.sample_size, self.sample_max_m)
-        else:
-            # floor(frac * K_t) over the smallest row budget: the head keeps >= (1 - frac) of K_t.
-            m = min(int(self.sample_frac * budget_min), self.sample_max_m)
-            if m < self.sample_min_m:
-                m = 0
-        if self.tail_in_budget and m >= budget_min:
-            return 0  # K_t cannot hold both a non-empty head and the tail
-        return m
 
     def _update_retrieval_plan(self, visible_lengths):
         prompt_lengths = self.prompt_lengths
@@ -2164,25 +3439,64 @@ class cometkv_cache(KV_Cache):
 
         retrieval_len = (range1_end - range1_start).clamp(min=0)
         range2_len = (range2_end - range2_start).clamp(min=0)
-        # Length-based budget K_t per row (head capacity before any tail accounting).
         topk_batch = self._compute_topk_for_lengths(retrieval_len, preserved_len, visible_lengths)
+        self.requested_sparse_len_host = max(0, int(topk_batch.max().item()))
+        if self.requested_sparse_len_host > self.selected_indices_buffer.size(1):
+            raise RuntimeError("CometKV head budget exceeds preallocated generation capacity")
+        self.active_sparse_len_host = self.requested_sparse_len_host
         self.budget_plan_visible_length_host = int(visible_lengths[0].item())
         # Max candidate count across rows (range1 + range2; range2 is empty in decode). Lets the topk
         # kernels launch only the chunks covering real candidates instead of the full padded signature
         # width. Updated only here (slide steps / init), reused by every step's topk launch.
         self.active_candidates_host = int((retrieval_len + range2_len).max().item())
-        # Tail size m, committed only at init/slide boundaries so captured shapes stay fixed within
-        # a window. With tail_in_budget the head gives m of its K_t slots to the tail.
-        m = self._plan_tail_size(int(topk_batch.min().item()), int(topk_batch.max().item()),
-                                 int(visible_lengths.max().item()))
-        if self.tail_in_budget and m > 0:
-            topk_batch = topk_batch - m
-        self.requested_sparse_len_host = max(0, int(topk_batch.max().item()))
-        if self.requested_sparse_len_host > self.selected_indices_buffer.size(1):
-            raise RuntimeError("CometKV head budget exceeds preallocated generation capacity")
-        self.active_sparse_len_host = self.requested_sparse_len_host
-        self.active_sample_len_host = m
-        self.active_retrieval_len_host = self.active_sparse_len_host + m
+        # Independent tail quota: never subtract samples from the length-based head.
+        # Commit only at init/slide boundaries, keeping captured shapes fixed within a window.
+        total_k = self.active_sparse_len_host
+        m = 0
+        if self.cross_head_realloc:
+            # Same-mean cross-head budget reallocation: avg_h(m_h) == min(256, K_t // 4), H_h + m_h == K_t.
+            if self.active_candidates_host > total_k:
+                m_bar = min(256, total_k // 4)
+                m = min(
+                    self.sample_max_m,
+                    int(round(m_bar * self.opt_config.cross_head_realloc_max_mult)),
+                    total_k // 2,
+                )
+            self.active_sample_len_host = m
+            self.active_retrieval_len_host = total_k
+        elif self.adaptive_split:
+            # Module E (#4): Fixed total budget H_h* + m_h* == K_t.
+            # Preallocate tail buffer to max feasible split candidate <= K_t * split_m_cap_frac.
+            if self.active_candidates_host > total_k:
+                m_cap_plan = int(total_k * self.opt_config.split_m_cap_frac)
+                feasible = [int(c) for c in self.opt_config.split_candidates if 0 <= int(c) <= m_cap_plan]
+                m = max(feasible) if feasible else 0
+            self.active_sample_len_host = m
+            self.active_retrieval_len_host = total_k
+        elif (
+            self.v2_enabled
+            and self.opt_config.strict_capped_quarter_tail
+            and self.sample_size is None
+            and self.sample_frac == 0.0
+        ):
+            # Default v2 strict budget split: m = min(256, K_t // 4), H = K_t - m (H + m == K_t strictly!)
+            if self.active_candidates_host > total_k and total_k > 16:
+                m = max(0, min(256, total_k // 4, total_k - 16, self.sample_max_m))
+                head_k = total_k - m
+                self.active_sparse_len_host = head_k
+                topk_batch = torch.clamp(topk_batch - m, min=0)
+            self.active_sample_len_host = m
+            self.active_retrieval_len_host = self.active_sparse_len_host + m
+        else:
+            if self.active_candidates_host > total_k:
+                if self.sample_size is not None:
+                    m = min(self.sample_size, self.sample_max_m)
+                elif self.sample_frac > 0.0:
+                    m = min(int(round(self.sample_frac * total_k)), self.sample_max_m)
+                    if m < self.sample_min_m:
+                        m = 0
+            self.active_sample_len_host = m
+            self.active_retrieval_len_host = total_k + m
 
         self.range_starts_buffer[:, 0].copy_(range1_start.to(torch.int32).repeat_interleave(self.kv_head))
         self.range_ends_buffer[:, 0].copy_(range1_end.to(torch.int32).repeat_interleave(self.kv_head))
@@ -2330,14 +3644,21 @@ class cometkv_cache(KV_Cache):
 
         block_idx = (1 + (int(evict_start_step) + self._fixed_prompt_local_recent_overlap())
                      // self._fixed_prompt_local_slide_stride()) if self.block_stats else 0
-        packed = self._build_prefill_signatures(
-            key_rows, layer_idx, row_start=0, freeze_norm_scale=False, block_idx=block_idx,
-        )
-        self.signature_index[layer_idx][:, :, token_start:token_end, :].copy_(
-            packed.view(self.batch_size, self.kv_head, evict_count, self.sig_bytes)
-        )
-        if self.q_bias is not None:
-            self.q_bias[layer_idx][:, token_start:token_end].copy_(self._last_qbias)
+        if self.use_soa_128bit_rabitq:
+            sb, mt = self._build_soa_signatures(
+                key_rows, layer_idx, row_start=0, freeze_mean=False, block_idx=block_idx,
+            )
+            self.soa_sign_bits[layer_idx][:, token_start:token_end, :].copy_(sb)
+            self.soa_meta[layer_idx][:, token_start:token_end, :].copy_(mt)
+        else:
+            packed = self._build_prefill_signatures(
+                key_rows, layer_idx, row_start=0, freeze_norm_scale=False, block_idx=block_idx,
+            )
+            self.signature_index[layer_idx][:, :, token_start:token_end, :].copy_(
+                packed.view(self.batch_size, self.kv_head, evict_count, self.sig_bytes)
+            )
+            if self.qcenter != "off":
+                self.q_bias[layer_idx][:, token_start:token_end].copy_(self._last_qbias)
 
         self.sig_active_blocks[layer_idx] = max(self.sig_active_blocks[layer_idx], block_idx + 1)
         # Rebuild only AFTER this layer has published its own new keys. Other
@@ -2412,6 +3733,8 @@ class cometkv_cache(KV_Cache):
         if self.active_sample_len_host > 0:
             for key, st in self._sample_state.items():
                 st["noise"].uniform_(generator=self._sample_gen[key])
+                if self.sampler_mode == "systematic_pps":
+                    st["u_rand"].uniform_(generator=self._sample_gen[key])
 
     def cg_advance_host_step(self):
         # Driver calls this EAGERLY after replaying the captured decode step to advance host counters
@@ -2427,10 +3750,31 @@ class cometkv_cache(KV_Cache):
 
     def cg_is_slide_step(self):
         # Host-only (no GPU sync) check: does the lockstep window slide on the NEXT decode step?
+        if self._elastic_dense_mode:
+            return True
         step = int(self.context) - int(self.lockstep_prompt_length_host)
         return self._fixed_prompt_local_window_start(step + 1) > self._fixed_prompt_local_window_start(step)
 
     def decode_update_kv_cache(self, key_states, value_states, layer_idx):
+        # Module F (#7): Elastic VRAM watermark mode — append directly to dense GPU pool until crossing watermark.
+        if self._elastic_dense_mode:
+            if layer_idx == 0:
+                next_len = self._elastic_dense_len + 1
+                if self._total_kv_bytes_for_len(next_len) > self.gpu_kv_watermark_bytes:
+                    self._elastic_spill_all_layers_to_offload()
+            if self._elastic_dense_mode:
+                pos = self._elastic_dense_len
+                if pos >= self._elastic_gpu_cap:
+                    self._elastic_spill_all_layers_to_offload()
+                else:
+                    self._elastic_gpu_k[layer_idx][:, pos:pos + 1].copy_(key_states)
+                    self._elastic_gpu_v[layer_idx][:, pos:pos + 1].copy_(value_states)
+                    if layer_idx == self.layer_num - 1:
+                        self._elastic_dense_len += 1
+                        self.visible_lengths.add_(1)
+                        self.context += 1
+                        self.lockstep_decode_step_host = int(self.context) - int(self.lockstep_prompt_length_host)
+                    return None, None
         if self.use_cuda_graph:
             with self._cuda_device_guard(self.layer_mapping[str(layer_idx)]):
                 self._cg_decode_append(key_states, value_states, layer_idx)
@@ -2846,6 +4190,24 @@ class cometkv_cache(KV_Cache):
         self._event_profile_end("decode_direct_concat_gather_pack", _pack_event_t)
         _flash_event_t = self._event_profile_start()
         try:
+            if self.adaptive_split and self.num_gpus == 1 and pack_recent_at_offsets is not None:
+                rows = self.batch_groups
+                W = self.cg_concat_width
+                q_row = queries.reshape(rows, 1, self.group_size, self.head_dim)
+                fk_row = self._cg_concat_k[layer_idx].view(rows, W, 1, self.head_dim)
+                fv_row = self._cg_concat_v[layer_idx].view(rows, W, 1, self.head_dim)
+                res = flash_attn_with_kvcache(
+                    q=q_row,
+                    k_cache=fk_row,
+                    v_cache=fv_row,
+                    cache_seqlens=self._cg_per_row_seqlens,
+                    causal=False,
+                    return_softmax_lse=return_lse,
+                )
+                if return_lse:
+                    out_r, lse_r = res
+                    return out_r.reshape(queries.shape), lse_r.reshape(self.batch_size, self.num_heads, 1)
+                return res.reshape(queries.shape)
             return flash_attn_with_kvcache(
                 q=queries,
                 k_cache=flash_keys,
@@ -2894,6 +4256,8 @@ class cometkv_cache(KV_Cache):
                 )
             tk, tv = self._cg_legacy_tmp[layer_idx]
         hit = self.hit_mask_buffer[:, :max_topk]
+        if not hit.is_contiguous():
+            hit = hit.contiguous()
         gather_args = (
             self.static_keys[layer_idx].view(rows, self.static_pattern_total, dim),
             self.static_values[layer_idx].view(rows, self.static_pattern_total, dim),
@@ -2950,9 +4314,26 @@ class cometkv_cache(KV_Cache):
             cv[:, :static_len, :].copy_(tvv[:, :static_len, :])
             ck[:, static_len:static_len + sparse_len, :].copy_(tkk[:, static_len:static_len + sparse_len, :])
             cv[:, static_len:static_len + sparse_len, :].copy_(tvv[:, static_len:static_len + sparse_len, :])
-        lo = static_len + sparse_len
-        ck[:, lo:lo + recent_cap, :].copy_(self.decode_hot_keys[layer_idx].view(rows, recent_cap, dim))
-        cv[:, lo:lo + recent_cap, :].copy_(self.decode_hot_values[layer_idx].view(rows, recent_cap, dim))
+        if self.adaptive_split and pack_recent_at_offsets is not None:
+            split_st = self._split_state_for(ck.device)
+            pack_recent_at_offsets(
+                self.decode_hot_keys[layer_idx].view(rows, recent_cap, dim),
+                self.decode_hot_values[layer_idx].view(rows, recent_cap, dim),
+                ck,
+                cv,
+                split_st["head_lens"],
+                self._cg_per_row_seqlens,
+                static_len,
+                0,
+                recent_cap,
+                self._cg_cache_seqlens,
+                split_st["tail_lens"],
+                self.kv_head,
+            )
+        else:
+            lo = static_len + sparse_len
+            ck[:, lo:lo + recent_cap, :].copy_(self.decode_hot_keys[layer_idx].view(rows, recent_cap, dim))
+            cv[:, lo:lo + recent_cap, :].copy_(self.decode_hot_values[layer_idx].view(rows, recent_cap, dim))
         # flash views [batch, W, kv_head, dim]
         fk = self._static_fixed_concat_kvcache_view(self._cg_concat_k[layer_idx], W)
         fv = self._static_fixed_concat_kvcache_view(self._cg_concat_v[layer_idx], W)
@@ -2964,6 +4345,26 @@ class cometkv_cache(KV_Cache):
         # cache_seqlens (device, driver-set) supplies the per-step live length, masking the padded tail.
         # num_splits is left auto: flash derives it on the host from the FIXED k_cache width W (not from
         # the device cache_seqlens), so it is constant across replays -> graph-safe AND split-kv-fast.
+        if self.adaptive_split and pack_recent_at_offsets is not None:
+            rows = self.batch_groups
+            W = self.cg_concat_width
+            q_row = queries.reshape(rows, 1, self.group_size, self.head_dim)
+            fk_row = self._cg_concat_k[layer_idx].view(rows, W, 1, self.head_dim)
+            fv_row = self._cg_concat_v[layer_idx].view(rows, W, 1, self.head_dim)
+            if self.active_sample_len_host > 0:
+                out_r, lse_r = flash_attn_with_kvcache(
+                    q=q_row, k_cache=fk_row, v_cache=fv_row, cache_seqlens=self._cg_per_row_seqlens,
+                    causal=False, return_softmax_lse=True,
+                )
+                out = out_r.reshape(queries.shape)
+                lse_main = lse_r.reshape(self.batch_size, self.num_heads, 1)
+                self._sampled_tail_attention(queries, layer_idx, out, lse_main)
+            else:
+                out = flash_attn_with_kvcache(
+                    q=q_row, k_cache=fk_row, v_cache=fv_row, cache_seqlens=self._cg_per_row_seqlens,
+                    causal=False,
+                ).reshape(queries.shape)
+            return out
         if self.active_sample_len_host > 0:
             out, lse_main = flash_attn_with_kvcache(
                 q=queries, k_cache=fk, v_cache=fv, cache_seqlens=self._cg_cache_seqlens,
@@ -2977,6 +4378,19 @@ class cometkv_cache(KV_Cache):
         return out
 
     def sparse_attention(self, queries, layer_idx, static_len=None):
+        if self._elastic_dense_mode:
+            with self._cuda_device_guard(queries.device):
+                live_len = self._elastic_dense_len + (1 if layer_idx < self.layer_num - 1 else 0)
+                seqlens = torch.full(
+                    (self.batch_size,), live_len, dtype=torch.int32, device=queries.device
+                )
+                return flash_attn_with_kvcache(
+                    q=queries,
+                    k_cache=self._elastic_gpu_k[layer_idx],
+                    v_cache=self._elastic_gpu_v[layer_idx],
+                    cache_seqlens=seqlens,
+                    causal=False,
+                )
         if self.use_cuda_graph:
             with self._cuda_device_guard(queries.device):
                 return self._cg_sparse_attention(queries, layer_idx)

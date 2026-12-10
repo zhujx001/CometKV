@@ -23,6 +23,7 @@ def _reference_scorer_without_query_centering(monkeypatch):
     # The oracles here model the 120-bit scorer; query centering (the default) is covered
     # by test_cometkv_qcenter.py.
     monkeypatch.setenv("COMETKV_QCENTER", "off")
+    monkeypatch.setenv("COMETKV_OPT_ENABLE", "0")
 
 
 class FakeEvent:
@@ -57,8 +58,6 @@ def make_cache(layer_num=2, **overrides):
         prefill_bsz=1,
         num_gpus=1,
         model_size=8,
-        # Tiny synthetic contexts: keep a 16-token floor so rho * L_t still selects tokens.
-        sig_min_retrieval_topk=16,
     )
     params.update(overrides)
     return cometkv_cache(
@@ -74,19 +73,12 @@ def build_reference_random_orth_projection(sig_bits=128, head_dim=128, sig_seed=
     return q[:, :sig_bits].t().contiguous()
 
 
-def block0_span(length, sink=4):
-    """Block-0 statistics use the prompt minus the sink (make_cache: sink 4)."""
-    start = min(length, sink)
-    return (start, length) if length > start else (0, length)
-
-
 def pack_reference(vectors, projection, norm_margin=0.0):
     valid_length = vectors.shape[-2]
     leading_shape = vectors.shape[:-2]
     row_vectors = vectors.reshape(-1, valid_length, vectors.shape[-1]).contiguous()
     vectors_fp32 = row_vectors.float()
-    start, end = block0_span(valid_length)
-    prompt_mean = vectors_fp32[:, start:end].sum(dim=1, keepdim=True) / max(end - start, 1)
+    prompt_mean = vectors_fp32.sum(dim=1, keepdim=True) / max(valid_length, 1)
     centered = vectors_fp32 - prompt_mean
     projected = torch.matmul(centered, projection.t())
     bits = (projected >= 0).to(torch.uint8)
@@ -96,8 +88,8 @@ def pack_reference(vectors, projection, norm_margin=0.0):
     packed = (bits.view(*bits.shape[:-1], -1, 8) * bit_weights).sum(dim=-1).to(torch.uint8)
 
     log_norms = centered.norm(dim=-1).clamp_min(1e-6).log()
-    lo = log_norms[:, start:end].min(dim=-1).values
-    hi = log_norms[:, start:end].max(dim=-1).values
+    lo = log_norms.min(dim=-1).values
+    hi = log_norms.max(dim=-1).values
     if norm_margin > 0:
         span = (hi - lo).clamp_min(1e-6)
         lo = lo - norm_margin * span
@@ -299,7 +291,6 @@ def test_retrieval_budget_excludes_sink_and_recent_tokens_by_default():
         static_pattern_end=32,
         retrieval_budget=0.02,
         sig_token_cache_size=1024,
-        sample_mode="off",          # head budget only; the tail split is tested below
     )
     cache.prompt_lengths.fill_(32768)
     cache.visible_lengths.fill_(32768)
@@ -309,17 +300,6 @@ def test_retrieval_budget_excludes_sink_and_recent_tokens_by_default():
 
     # floor(32768 * 0.02) = 655 sparse retrieved tokens; sink/recent are direct attention.
     assert torch.equal(cache.topk_buffer, torch.full((cache.batch_groups,), 655, dtype=torch.int32, device=DEVICE))
-
-
-def test_default_32k_budget_gives_a_quarter_to_the_tail():
-    # Paper defaults at L = 32768 (= the sampling threshold): K_t = 655, m = floor(655 / 4) = 163.
-    cache = make_cache(layer_num=1, max_length=32768, max_new_length=1, static_pattern_start=4,
-                       static_pattern_end=32, retrieval_budget=0.02, sig_token_cache_size=1024)
-    for lengths in (cache.prompt_lengths, cache.visible_lengths, cache.layer_visible_lengths):
-        lengths.fill_(32768)
-    cache.prepare_cache()
-    assert cache.active_sample_len_host == 163
-    assert torch.equal(cache.topk_buffer, torch.full((cache.batch_groups,), 492, dtype=torch.int32, device=DEVICE))
 
 
 def test_retrieval_budget_can_count_sink_and_recent_tokens():
@@ -332,7 +312,6 @@ def test_retrieval_budget_can_count_sink_and_recent_tokens():
         retrieval_budget=0.02,
         sig_token_cache_size=1024,
         exclude_preserved_from_budget=False,
-        sample_mode="off",
     )
     cache.prompt_lengths.fill_(32768)
     cache.visible_lengths.fill_(32768)
@@ -1970,9 +1949,8 @@ def test_asym_n8_prefill_packs_sign_bits_and_norm_byte():
 
     P = build_reference_random_orth_projection().to(DEVICE)
     keys = k.transpose(1, 2).reshape(2, seq_len, 128).float()
-    # P0 centering: signatures/norms are built from k - mu, mu frozen from the prompt minus the sink.
-    start, end = block0_span(seq_len)
-    mu_ref = keys[:, start:end].mean(dim=1, keepdim=True)
+    # P0 centering: signatures/norms are built from k - mu, mu frozen from the prompt.
+    mu_ref = keys.mean(dim=1, keepdim=True)
     assert torch.allclose(cache.sig_key_mean[0], mu_ref.squeeze(1), atol=1e-4)
     centered = keys - mu_ref
     bits_ref = (torch.matmul(centered, P.t()) >= 0).to(torch.uint8)[..., :120]
@@ -1983,7 +1961,7 @@ def test_asym_n8_prefill_packs_sign_bits_and_norm_byte():
     norms = centered.norm(dim=-1).clamp_min(1e-6).log()
     lo = cache.sig_norm_lo[0]
     step = cache.sig_norm_step[0]
-    assert torch.allclose(lo, norms[:, start:end].min(dim=1).values, atol=1e-4)
+    assert torch.allclose(lo, norms.min(dim=1).values, atol=1e-4)
     code_ref = torch.round((norms - lo.unsqueeze(1)) / step.unsqueeze(1)).clamp(0, 255).to(torch.uint8)
     assert torch.equal(sig[..., 15], code_ref)
 
@@ -2075,11 +2053,8 @@ def _make_sampled_cache(monkeypatch, frac, selector="asym_n8", seq_len=96, sig_t
     # UNCLIPPED estimator unless a test opts in explicitly (see the mean-cap clip test).
     monkeypatch.setenv("COMETKV_SAMPLE_CLIP", str(clip))
     torch.manual_seed(5)
-    # Tiny prompts: pin the additional-tail accounting (COMETKV_TAIL_IN_BUDGET=0) and no context
-    # threshold so the sampler contracts below still run; paper accounting is covered in
-    # test_cometkv_tail_budget.py.
     cache = make_cache(layer_num=1, max_length=128, sig_selector=selector, sig_topk=sig_topk,
-                       sig_min_retrieval_topk=0, tail_in_budget=False, sample_min_context=0)
+                       sig_min_retrieval_topk=0)
     q = torch.randn((1, seq_len, 4, 128), dtype=DTYPE, device=DEVICE)
     k = torch.randn((1, seq_len, 2, 128), dtype=DTYPE, device=DEVICE)
     v = torch.randn_like(k)
@@ -2110,6 +2085,7 @@ def test_sampled_tail_decode_matches_contract_oracle(monkeypatch):
     # softmax over [main concat rows] U [sampled slots with -log(m*q_j) corrected logits] —
     # which independently validates both the correction wiring and the LSE merge identity.
     monkeypatch.setenv("COMETKV_SAMPLE_AUTOSCALE", "1")
+    monkeypatch.setenv("COMETKV_SAMPLE_EXCLUDE_HEAD", "0")
     cache = _make_sampled_cache(monkeypatch, 0.25)
     m, kh = cache.active_sample_len_host, cache.active_sparse_len_host
     assert m > 0
@@ -2156,10 +2132,8 @@ def test_sampled_tail_decode_matches_contract_oracle(monkeypatch):
     recent_len = cache._lockstep_fixed_prompt_recent_length_host(0)
     main_len = static_len + recent_len + kh
     rows, dim = cache.batch_groups, cache.head_dim
-    k_main = cache._static_fixed_concat_rows_view(
-        cache.static_fixed_concat_flash_key_storage[0], main_len).reshape(rows, main_len, dim).float()
-    v_main = cache._static_fixed_concat_rows_view(
-        cache.static_fixed_concat_flash_value_storage[0], main_len).reshape(rows, main_len, dim).float()
+    k_main = cache._cg_concat_k[0].view(rows, cache.cg_concat_width, dim)[:, :main_len].float()
+    v_main = cache._cg_concat_v[0].view(rows, cache.cg_concat_width, dim)[:, :main_len].float()
     # single-layer test cache -> the batched window path stores layer 0's tail in wk/wv[0]
     k_tail, v_tail = st["wk"][0].float(), st["wv"][0].float()
     qg = queries.reshape(rows, cache.group_size, dim).float()
@@ -2193,10 +2167,8 @@ def test_sampled_tail_clip_caps_at_mean_plus_clip(monkeypatch):
     recent_len = cache._lockstep_fixed_prompt_recent_length_host(0)
     main_len = static_len + recent_len + kh
     rows, dim = cache.batch_groups, cache.head_dim
-    k_main = cache._static_fixed_concat_rows_view(
-        cache.static_fixed_concat_flash_key_storage[0], main_len).reshape(rows, main_len, dim).float()
-    v_main = cache._static_fixed_concat_rows_view(
-        cache.static_fixed_concat_flash_value_storage[0], main_len).reshape(rows, main_len, dim).float()
+    k_main = cache._cg_concat_k[0].view(rows, cache.cg_concat_width, dim)[:, :main_len].float()
+    v_main = cache._cg_concat_v[0].view(rows, cache.cg_concat_width, dim)[:, :main_len].float()
     k_tail, v_tail = st["wk"][0].float(), st["wv"][0].float()
     qg = queries.reshape(rows, cache.group_size, dim).float()
     lg_main = torch.bmm(qg, k_main.transpose(1, 2)) / math.sqrt(dim)

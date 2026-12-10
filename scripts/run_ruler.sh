@@ -30,7 +30,7 @@ TASKS="${TASKS:-niah_single_1 niah_single_2 niah_single_3 niah_multikey_1 niah_m
 RULER_LENGTHS="${RULER_LENGTHS:-${LENGTHS:-32768 65536 98304}}"
 DTYPE="${DTYPE:-bf16}"
 PREFILL_METHOD="${PREFILL_METHOD:-full}"
-COMETKV_MIN_RETRIEVAL_TOPK="${COMETKV_MIN_RETRIEVAL_TOPK:-0}"
+COMETKV_MIN_RETRIEVAL_TOPK="${COMETKV_MIN_RETRIEVAL_TOPK:-16}"
 COMETKV_TOKEN_CACHE_SIZE="${COMETKV_TOKEN_CACHE_SIZE:-1024}"
 SIG_BITS="${SIG_BITS:-128}"
 SIG_SEED="${SIG_SEED:-1234}"
@@ -111,19 +111,19 @@ resolve_model() {
       MODEL_KEY="${MODEL_KEY:-llama-3-8b-1048k}"
       MODEL_TAG="${MODEL_TAG:-Llama-3-8B-Instruct-Gradient-1048k}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-Llama-3-8B-Instruct-Gradient-1048k}"
-      MODEL_PATH="${MODEL_PATH:-gradientai/Llama-3-8B-Instruct-Gradient-1048k}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/Llama-3-8B-Instruct-Gradient-1048k}"
       ;;
     deepseek-r1-distill-llama-8b|deepseek-r1-distill-llama-8b)
       MODEL_KEY="${MODEL_KEY:-deepseek-r1-distill-llama-8b}"
       MODEL_TAG="${MODEL_TAG:-DeepSeek-R1-Distill-Llama-8B}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-DeepSeek-R1-Distill-Llama-8B}"
-      MODEL_PATH="${MODEL_PATH:-deepseek-ai/DeepSeek-R1-Distill-Llama-8B}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/DeepSeek-R1-Distill-Llama-8B}"
       ;;
     deepseek-r1-distill-qwen-7b|deepseek-r1-distill-qwen-7b)
       MODEL_KEY="${MODEL_KEY:-deepseek-r1-distill-qwen-7b}"
       MODEL_TAG="${MODEL_TAG:-DeepSeek-R1-Distill-Qwen-7B}"
       CONFIG_MODEL_NAME="${CONFIG_MODEL_NAME:-DeepSeek-R1-Distill-Qwen-7B}"
-      MODEL_PATH="${MODEL_PATH:-deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}"
+      MODEL_PATH="${MODEL_PATH:-${MODEL_ROOT:-/home/zjxtmp/models}/DeepSeek-R1-Distill-Qwen-7B}"
       ;;
     *)
       echo "Unsupported MODEL_NAME=${MODEL_NAME}" >&2

@@ -250,7 +250,7 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, model_path, m
             sig_bits=getattr(args, "sig_bits", 128),
             sig_chunk_size=getattr(args, "sig_chunk_size", 16384),
             sig_seed=getattr(args, "sig_seed", 1234),
-            cometkv_min_retrieval_topk=getattr(args, "cometkv_min_retrieval_topk", 0),
+            cometkv_min_retrieval_topk=getattr(args, "cometkv_min_retrieval_topk", 16),
             cometkv_token_cache_size=getattr(args, "cometkv_token_cache_size", 1024),
             cometkv_static_pattern_start=getattr(args, "cometkv_static_pattern_start", None),
             cometkv_static_pattern_end=getattr(args, "cometkv_static_pattern_end", None),
@@ -258,10 +258,11 @@ def get_pred(llm, data, max_new_tokens, prompt_format, model_name, model_path, m
             cometkv_selector=getattr(args, "cometkv_selector", "asym_n8"),
             cometkv_stats_mode=getattr(args, "cometkv_stats_mode", "block"),
             cometkv_query_aggregation=getattr(args, "cometkv_query_aggregation", "q_sum"),
+            cometkv_legacy_v1=getattr(args, "legacy_v1", False),
         )
 
         out = llm.generate(
-            use_cuda_graph=attn_type == "CometKV" and os.environ.get("COMETKV_USE_CUDA_GRAPH", "1") == "1",
+            use_cuda_graph=attn_type == "CometKV" and os.environ.get("ICDE_USE_CUDA_GRAPH", "0") == "1",
             attention_type=attn_type,
             inputs_ids=input_ids.to(llm.layers[0].device),
             attention_masks=attention_masks.to(llm.layers[0].device),

@@ -123,7 +123,7 @@ def test_latency_entrypoint_defaults_to_fwe_data_and_single_batch():
     argv = latency.build_sweep_argv(["--model_path", "/models/llama"])
 
     assert argv[argv.index("--data_path") + 1].endswith("/test_data/fwe.json")
-    assert argv[argv.index("--lengths") + 1] == "16k,32k,64k,96k"
+    assert argv[argv.index("--lengths") + 1] == "32k,64k,96k"
     assert argv[argv.index("--batch_sizes") + 1] == "1"
     assert argv[-2:] == ["--model_path", "/models/llama"]
 

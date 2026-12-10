@@ -55,6 +55,16 @@
             "template_type": "meta-chat",
             "framework": "hf",
             "tokenizer_type": "hf"
+        },
+        "qwen2.5-32b": {
+            "path": "Qwen/Qwen2.5-32B-Instruct",
+            "aliases": [
+                "Qwen2.5-32B-Instruct",
+                "Qwen/Qwen2.5-32B-Instruct"
+            ],
+            "template_type": "meta-chat",
+            "framework": "hf",
+            "tokenizer_type": "hf"
         }
     },
     "datasets": {

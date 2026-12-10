@@ -107,7 +107,7 @@ def test_parse_args_accepts_cometkv_attn_type(monkeypatch):
     assert not hasattr(args, "cometkv_token_cache_lru")
     assert not hasattr(args, "cometkv_prefill_sync_mode")
     assert not hasattr(args, "cometkv_prefill_async_window")
-    assert args.cometkv_min_retrieval_topk == 0
+    assert args.cometkv_min_retrieval_topk == 16
     assert args.cometkv_exclude_preserved_from_budget is True
     assert not hasattr(args, "hashcluster_method")
     assert not hasattr(args, "estimation_budget")
@@ -215,7 +215,7 @@ def test_generate_config_builds_cometkv_defaults(monkeypatch):
     assert config["CometKV"]["static_pattern_start"] == 4
     assert config["CometKV"]["sig_chunk_size"] == 131072
     assert config["CometKV"]["sig_token_cache_size"] == 1024
-    assert config["CometKV"]["sig_min_retrieval_topk"] == 0
+    assert config["CometKV"]["sig_min_retrieval_topk"] == 16
     assert config["CometKV"]["exclude_preserved_from_budget"] is True
     assert config["CometKV"]["query_aggregation"] == "q_sum"
     assert "sig_union3_prefetch_ratio" not in config["CometKV"]
@@ -239,20 +239,26 @@ def test_generate_config_builds_cometkv_defaults(monkeypatch):
     assert "use_pred_q" not in config["CometKV"]
 
 
-@pytest.mark.parametrize("mode,size,fraction,expected", [
-    (None, None, None, ("fraction", 256, 0.25)), ("size", "32", None, ("size", 32, 0.25)),
-    (None, None, "0", ("fraction", 256, 0.0)), ("off", "64", "0", ("off", 64, 0.0)),
+@pytest.mark.parametrize("opt_enable,size,fraction,expected", [
+    (None, None, None, None),
+    ("0", None, None, 256),
+    (None, "32", None, 32),
+    (None, None, "0", None),
+    (None, "64", "0", 64),
 ])
-def test_generate_config_tail_sampling_settings(monkeypatch, mode, size, fraction, expected):
+def test_generate_config_independent_tail_quota(monkeypatch, opt_enable, size, fraction, expected):
     pred = load_pred_module(monkeypatch)
-    for name, value in (("COMETKV_SAMPLE_MODE", mode), ("COMETKV_SAMPLE_SIZE", size),
-                        ("COMETKV_SAMPLE_FRAC", fraction)):
+    for name, value in (
+        ("COMETKV_OPT_ENABLE", opt_enable),
+        ("COMETKV_SAMPLE_SIZE", size),
+        ("COMETKV_SAMPLE_FRAC", fraction),
+    ):
         monkeypatch.delenv(name, raising=False)
         if value is not None:
             monkeypatch.setenv(name, value)
     monkeypatch.setenv("COMETKV_MAX_RETRIEVAL_TOPK", "128")
     cometkv = pred.generate_config(pred.DEFAULT_MODEL_PATH, 4096, "CometKV")["CometKV"]
-    assert (cometkv["sample_mode"], cometkv["sample_size"], cometkv["sample_frac"]) == expected
+    assert cometkv["sample_size"] == expected
     assert cometkv["sig_max_retrieval_topk"] == 128
 
 
